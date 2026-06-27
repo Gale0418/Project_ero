@@ -13,6 +13,14 @@ from core.settings import SPINNER_EMOJIS, GLOBAL_TAG_BLACKLIST, TAG_CONFLICT_MAP
 
 os.system('')
 
+def configure_utf8_console():
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure:
+            reconfigure(encoding="utf-8", errors="replace")
+
+configure_utf8_console()
+
 class EvaText:
     HEADER = '\033[95m'
     BLUE = '\033[94m'
