@@ -1,198 +1,592 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-Hant" data-theme="paper">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Project Ero - WebUI v2.1</title>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=JetBrains+Mono&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Project Ero — Atelier · 印刷畫室工作檯</title>
+  <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
-    <div class="app-container">
-        <!-- Header -->
-        <header class="glass-panel">
-            <div class="header-title">
-                <h1>(｀・ω・´)b PROJECT ERO WEBUI v2.1</h1>
-                <p>True Story Pipeline & Multi-Mode Generation</p>
-            </div>
-            <div class="status-indicator">
-                <span id="sd-status-dot" class="dot red"></span>
-                <span id="sd-status-text">SD WebUI: Offline</span>
-                <button id="btn-start-sd" class="icon-btn hidden" style="margin-left: 10px; padding: 0.2rem 0.5rem; font-size: 0.75rem;">🚀 Start</button>
-            </div>
-        </header>
+  <div class="paper-grain" aria-hidden="true"></div>
 
-        <!-- Top Panel: Configuration -->
-        <div class="top-panel glass-panel">
-            <div class="panel-header">
-                <h2>Task Configuration</h2>
-                
-                <div class="controls mode-tabs">
-                    <button class="mode-btn active" data-mode="standard">Standard</button>
-                    <button class="mode-btn" data-mode="twophase">Draft → Refine</button>
-                    <button class="mode-btn" data-mode="remix">Remix Style</button>
-                </div>
+  <div class="atelier-shell">
+    <!-- 頂部工作檯狀態列 -->
+    <header class="topbar">
+      <div class="brand-cluster">
+        <div class="brand-seal" aria-hidden="true">印</div>
+        <div>
+          <div class="brand-title">
+            <span>PROJECT ERO</span>
+            <span class="brand-divider">·</span>
+            <span class="brand-sub">ATELIER</span>
+          </div>
+          <p id="kaomoji-status" class="kaomoji-line">(｀・ω・´)ゞ 畫室待機中，隨時等主人開單喔～</p>
+        </div>
+      </div>
 
-                <div class="controls">
-                    <button class="mode-btn active" id="btn-quick" aria-pressed="true" aria-controls="expert-panel">Quick Mode</button>
-                    <button class="mode-btn" id="btn-expert" aria-pressed="false" aria-controls="expert-panel">Expert Mode</button>
-                </div>
+      <div class="control-clusters">
+        <!-- Gemma 4 狀態控制 -->
+        <div class="status-pill" id="gemma-pill">
+          <span class="dot" id="gemma-dot"></span>
+          <div class="pill-meta">
+            <span class="pill-label">GEMMA 4 · 無審核</span>
+            <span class="pill-value" id="gemma-state-text">檢查中…</span>
+          </div>
+          <span class="vision-tag" id="vision-tag" title="視覺投影 mmproj 狀態">VISION</span>
+          <select id="gemma-device-select" class="mini-select" aria-label="Gemma 執行裝置">
+            <option value="cpu">CPU (省顯存)</option>
+            <option value="hybrid">混合加速 (-ngl 14)</option>
+            <option value="vulkan">Vulkan GPU</option>
+          </select>
+          <button id="btn-gemma-toggle" class="pill-btn primary" type="button">啟動</button>
+        </div>
+
+        <!-- 雙繪圖引擎切換 -->
+        <div class="status-pill engine-pill">
+          <div class="engine-tabs" role="tablist" aria-label="繪圖引擎切換">
+            <button class="engine-tab active" type="button" data-engine="sd_webui" id="tab-sd-webui" aria-selected="true">
+              <span class="dot" id="sd-dot"></span>
+              <span>SD WebUI</span>
+            </button>
+            <button class="engine-tab" type="button" data-engine="comfyui" id="tab-comfyui" aria-selected="false">
+              <span class="dot" id="comfy-dot"></span>
+              <span>ComfyUI</span>
+            </button>
+          </div>
+          <button id="btn-launch-engine" class="pill-btn" type="button" title="在本機開啟目前選定的繪圖引擎">啟動</button>
+          <button id="btn-refresh-status" class="icon-btn" type="button" title="重新整理連線與模型清單" aria-label="重新整理狀態">↻</button>
+        </div>
+
+        <!-- 硬體資源監控 -->
+        <div class="resource-meter" aria-label="硬體資源監控">
+          <div class="meter-row">
+            <span>RAM</span>
+            <div class="meter-track"><div id="ram-bar" class="meter-fill pine"></div></div>
+            <span id="ram-text" class="meter-num">-- / -- G</span>
+          </div>
+          <div class="meter-row">
+            <span>VRAM</span>
+            <div class="meter-track"><div id="vram-bar" class="meter-fill seal"></div></div>
+            <span id="vram-text" class="meter-num">-- / -- M</span>
+          </div>
+        </div>
+
+        <!-- 主題切換、效能優先與老闆鍵 -->
+        <div class="utility-btns">
+          <button id="btn-low-priority" class="pill-btn" type="button" title="使用電腦時調低 Gemma / 畫室 CPU 優先度避免卡頓；睡覺掛機切回全速">🚀 全速</button>
+          <button id="btn-theme-toggle" class="pill-btn" type="button" title="切換和紙暖白 / 深夜炭墨">🌓 炭墨</button>
+          <button id="btn-boss-key" class="pill-btn warn" type="button" title="連按兩下 Esc 也能切換（老闆來了偽裝 CMD）">🚨 老闆</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 三欄印刷畫室主體 -->
+    <main class="studio-grid">
+      <!-- 左欄：畫室列表與導演對話室 -->
+      <aside class="panel chat-panel" aria-label="導演對話室">
+        <div class="panel-header">
+          <div class="session-picker-wrap">
+            <select id="session-select" class="session-select" aria-label="切換繪圖工作坊"></select>
+            <button id="btn-new-session" class="icon-btn" type="button" title="建立新畫室">＋</button>
+            <button id="btn-delete-session" class="icon-btn danger" type="button" title="刪除目前畫室">🗑</button>
+          </div>
+        </div>
+
+        <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+        <form id="chat-form" class="chat-composer">
+          <div id="ref-preview-bar" class="ref-preview-bar hidden">
+            <img id="ref-preview-img" alt="參考圖預覽">
+            <div class="ref-preview-info">
+              <span>已附加參考圖</span>
+              <button id="btn-clear-ref" type="button" class="link-btn">移除</button>
+            </div>
+          </div>
+
+          <div id="base-version-banner" class="base-banner hidden">
+            <span id="base-version-label">將以版本作為精修基底</span>
+            <button id="btn-clear-base" type="button" class="link-btn">取消指定</button>
+          </div>
+
+          <div class="mode-strip" role="radiogroup" aria-label="創作模式">
+            <label class="mode-chip active" data-mode="auto_loop" title="自動辨識聊天或畫圖，並執行多輪自動視覺驗收">
+              <input type="radio" name="run-mode" value="auto_loop" checked>
+              <span>🎨 單圖創作</span>
+            </label>
+            <label class="mode-chip" data-mode="tournament" title="快畫 4 張選秀挑冠軍，並自動視覺驗收精修">
+              <input type="radio" name="run-mode" value="tournament">
+              <span>🏆 2×2 選秀</span>
+            </label>
+            <label class="mode-chip" data-mode="storyboard" title="一句話自動擴寫成自訂張數的連環故事，每幕鎖定主角並自動驗收">
+              <input type="radio" name="run-mode" value="storyboard">
+              <span>📖 連環故事</span>
+            </label>
+          </div>
+
+          <div id="storyboard-count-bar" class="story-bar hidden">
+            <label for="setting-scene-count">自訂連環張數（AI 自動擴寫細節）：</label>
+            <div class="scene-count-input-wrap">
+              <input id="setting-scene-count" class="mini-num-input" type="number" min="2" max="24" value="4">
+              <span class="unit-label">張</span>
+            </div>
+          </div>
+
+          <div class="composer-box">
+            <textarea id="chat-input" rows="3" placeholder="用中文告訴我你想畫什麼、想怎麼改，或試試靈感拉霸機… (Enter 送出)"></textarea>
+            <div class="composer-actions">
+              <div class="left-tools">
+                <label class="attach-btn" title="附帶參考圖">
+                  <input id="ref-file-input" type="file" accept="image/*" hidden>
+                  <span>📎 參考圖</span>
+                </label>
+                <button id="btn-slot-machine" class="attach-btn slot-btn" type="button" title="隨機轉出一個好玩的繪圖點子">🎲 靈感拉霸機</button>
+                <label class="attach-btn council-toggle" title="企劃與看圖驗收時，每次動態召集不同領域專家＋腦洞角色開會">
+                  <input id="chk-expert-council" type="checkbox" checked>
+                  <span>🏛 專家開會</span>
+                </label>
+                <label class="attach-btn clarify-toggle" title="畫前若有疑問會用選擇題反覆向你確認，直到沒問題再開畫">
+                  <input id="chk-clarify-before-draw" type="checkbox" checked>
+                  <span>❓ 畫前釐清</span>
+                </label>
+              </div>
+              <div class="send-cluster">
+                <button id="btn-cancel-run" class="btn-stop hidden" type="button">■ 緊急中止</button>
+                <button id="btn-send" class="btn-send" type="submit">送出指令</button>
+              </div>
+            </div>
+          </div>
+        </form>
+      </aside>
+
+      <!-- 中欄：進度捲軸 + 畫布展示 + 雙圖對比 + 底片時間軸 -->
+      <section class="panel stage-panel" aria-label="實體畫布與底片時間軸">
+        <div class="marquee-deck" id="marquee-deck" data-active="false">
+          <div class="marquee-top">
+            <div class="marquee-stage-label">
+              <span class="pulse-ring" aria-hidden="true"></span>
+              <span id="marquee-text">畫檯待機 · 支援自動驗收、2×2 選秀與連環分鏡</span>
+            </div>
+            <div class="marquee-meta">
+              <span id="marquee-round">IDLE</span>
+              <span id="marquee-pct">0%</span>
+            </div>
+          </div>
+          <div class="marquee-track">
+            <div id="marquee-fill" class="marquee-fill"></div>
+            <div class="marquee-shimmer" aria-hidden="true"></div>
+          </div>
+          <div class="step-nodes" aria-label="閉環步驟">
+            <span class="step-node" data-step="planning">① 導演企劃</span>
+            <span class="step-node" data-step="generating">② 算圖繪製</span>
+            <span class="step-node" data-step="critiquing">③ 視覺驗收</span>
+            <span class="step-node" data-step="deciding">④ 定稿決策</span>
+          </div>
+        </div>
+
+        <div class="canvas-stage" id="canvas-stage">
+          <div id="canvas-empty" class="canvas-empty">
+            <div class="empty-seal">印</div>
+            <h2>Atelier 印刷畫室已就緒</h2>
+            <p>上方確認 <strong>Gemma 4</strong> 與繪圖引擎為綠燈後，直接在左側輸入點子，或按 <strong>🎲 靈感拉霸機</strong> 轉出一張試試！</p>
+          </div>
+
+          <div id="single-view" class="image-viewport hidden">
+            <img id="stage-main-img" alt="目前預覽生成作品">
+          </div>
+
+          <div id="compare-view" class="compare-viewport hidden">
+            <img id="compare-base-img" class="compare-img base" alt="基準最佳版本">
+            <div id="compare-overlay" class="compare-overlay">
+              <img id="compare-curr-img" class="compare-img curr" alt="目前檢視版本">
+            </div>
+            <div id="compare-divider" class="compare-divider">
+              <span class="compare-handle">◀ ▶</span>
+            </div>
+            <span class="compare-badge left" id="compare-left-label">★ 最佳基準</span>
+            <span class="compare-badge right" id="compare-right-label">目前檢視</span>
+            <input id="compare-slider" class="compare-range" type="range" min="0" max="100" value="50" aria-label="雙圖對比滑桿">
+          </div>
+
+          <div id="canvas-toolbar" class="canvas-toolbar hidden">
+            <div class="toolbar-left">
+              <span id="stage-ver-badge" class="ver-pill">R1</span>
+              <span id="stage-ver-meta" class="ver-meta">Seed -</span>
+            </div>
+            <div class="toolbar-actions">
+              <button id="btn-toggle-compare" class="tool-btn" type="button">雙圖對比</button>
+              <button id="btn-set-best" class="tool-btn gold" type="button">★ 設為最佳</button>
+              <button id="btn-refine-from" class="tool-btn" type="button">以此圖微調</button>
+              <button id="btn-repair-details" class="tool-btn" type="button" title="低重繪保留構圖並強制 ADetailer 精修手部與五官">🩹 修手修臉</button>
+              <button id="btn-reuse-params" class="tool-btn" type="button" title="將這張圖的種子、步數、CFG 與比例套用到參數欄">🔁 沿用參數</button>
+              <button id="btn-open-folder" class="tool-btn" type="button" title="在 Windows 檔案總管開啟此圖片資料夾">📂 開啟資料夾</button>
+              <button id="btn-upscale-extras" class="tool-btn pine" type="button">✨ 2x 超解析</button>
+              <button id="btn-upscale-sd" class="tool-btn" type="button">💎 SD 放大</button>
+              <button id="btn-contact-sheet" class="tool-btn" type="button">🎞 接觸表</button>
+              <button id="btn-export-lora" class="tool-btn" type="button">🎭 匯出LoRA包</button>
+              <button id="btn-copy-prompt" class="tool-btn" type="button">複製 Prompt</button>
+              <a id="btn-download-img" class="tool-btn" download>下載 PNG</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="filmstrip-wrap">
+          <div class="filmstrip-header">
+            <span>底片時間軸 · FILMSTRIP</span>
+            <span id="filmstrip-count" class="filmstrip-count">0 個版本</span>
+          </div>
+          <div id="filmstrip" class="filmstrip" aria-label="生成歷史版本清單"></div>
+        </div>
+      </section>
+
+      <!-- 右欄：驗收報告 + 參數設定 + 偏好/角色鎖/插件顧問 -->
+      <aside class="panel inspector-panel" aria-label="驗收儀表與畫質參數">
+        <div class="inspector-tabs" role="tablist">
+          <button class="insp-tab active" type="button" data-tab="critique-tab">驗收報告</button>
+          <button class="insp-tab" type="button" data-tab="settings-tab">生成參數</button>
+          <button class="insp-tab" type="button" data-tab="bible-tab">偏好 / 插件</button>
+        </div>
+
+        <!-- Tab 1: 視覺驗收報告 -->
+        <div id="critique-tab" class="insp-body active">
+          <div id="critique-empty" class="insp-empty">
+            <p>選定任一已驗收版本後，這裡會顯示 Gemma Vision 的分數圓環、四維度拆解與具體修改建議。</p>
+          </div>
+          <div id="critique-content" class="hidden">
+            <div class="score-hero">
+              <svg class="score-ring" viewBox="0 0 120 120" aria-hidden="true">
+                <circle class="ring-bg" cx="60" cy="60" r="50"></circle>
+                <circle id="score-ring-fg" class="ring-fg" cx="60" cy="60" r="50"></circle>
+              </svg>
+              <div class="score-center">
+                <span id="critique-score-num" class="score-num">--</span>
+                <span class="score-max">/ 100</span>
+              </div>
+              <div class="score-summary-side">
+                <span id="critique-pass-badge" class="pass-badge">待評分</span>
+                <p id="critique-summary-text" class="critique-summary"></p>
+              </div>
             </div>
 
-            <div class="template-bar">
-                <select id="template-select">
-                    <option value="">-- Load Template --</option>
+            <div class="subscore-grid">
+              <div class="subscore-row">
+                <span>角色特徵</span>
+                <div class="subbar"><div id="sub-character"></div></div>
+                <span id="sub-character-val">-</span>
+              </div>
+              <div class="subscore-row">
+                <span>構圖場景</span>
+                <div class="subbar"><div id="sub-composition"></div></div>
+                <span id="sub-composition-val">-</span>
+              </div>
+              <div class="subscore-row">
+                <span>結構手部</span>
+                <div class="subbar"><div id="sub-anatomy"></div></div>
+                <span id="sub-anatomy-val">-</span>
+              </div>
+              <div class="subscore-row">
+                <span>畫面美感</span>
+                <div class="subbar"><div id="sub-aesthetics"></div></div>
+                <span id="sub-aesthetics-val">-</span>
+              </div>
+            </div>
+
+            <div id="critique-council-section" class="insp-section hidden">
+              <h3>🏛 驗收專家團講評</h3>
+              <div id="critique-council-box" class="council-card"></div>
+            </div>
+
+            <div class="insp-section">
+              <h3>驗收清單 CHECKLIST</h3>
+              <ul id="critique-checklist" class="checklist"></ul>
+            </div>
+
+            <div class="insp-section">
+              <h3>缺陷與處置 DEFECTS</h3>
+              <ul id="critique-defects" class="defect-list"></ul>
+            </div>
+
+            <div class="insp-section">
+              <h3>使用提示詞 PROMPT</h3>
+              <pre id="version-prompt-box" class="prompt-pre"></pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: 生成參數設定 -->
+        <div id="settings-tab" class="insp-body">
+          <div class="setting-card">
+            <div class="setting-card-title">模型與解碼器</div>
+            <div class="field-group">
+              <label for="setting-model">模型 Checkpoint</label>
+              <div class="inline-field">
+                <select id="setting-model"></select>
+                <button id="btn-refresh-models" class="icon-btn" type="button" title="重抓模型">↻</button>
+              </div>
+            </div>
+
+            <div class="two-col">
+              <div class="field-group">
+                <label for="setting-vae">VAE 解碼器</label>
+                <select id="setting-vae">
+                  <option value="auto">✨ 自動配對 VAE</option>
+                  <option value="none">跟隨內建 (None)</option>
                 </select>
-                <button id="btn-save-template" class="icon-btn" title="Save current prompts as template">💾 Save Template</button>
+              </div>
+              <div class="field-group">
+                <label for="setting-clip-skip">Clip 跳過層</label>
+                <select id="setting-clip-skip">
+                  <option value="0">✨ 自動 (1 / 2)</option>
+                  <option value="1">Clip Skip 1</option>
+                  <option value="2">Clip Skip 2</option>
+                  <option value="3">Clip Skip 3</option>
+                  <option value="4">Clip Skip 4</option>
+                </select>
+              </div>
             </div>
 
-            <form id="gen-form">
-                <!-- Mode-Specific Model Inputs -->
-                <div class="form-row">
-                    <div class="form-group" style="flex: 1;">
-                        <label id="lbl-model">Model (Draft)</label>
-                        <select id="model" required><option value="">Loading models...</option></select>
-                    </div>
-                    
-                    <div class="form-group twophase-only hidden" style="flex: 1;">
-                        <label>Final Model (Refine)</label>
-                        <select id="final-model"><option value="">Loading models...</option></select>
-                    </div>
+            <div class="field-group">
+              <label for="setting-refiner-model" title="先用上方大模型畫完構圖並驗收，最後統一只切換 1 次模型批次精描轉畫風">🎨 兩階段精描畫風模型（只切 1 次）</label>
+              <select id="setting-refiner-model">
+                <option value="">關閉（單模型直出）</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="setting-refiner-denoise">精描重繪幅度 (<span id="refiner-denoise-val">0.40</span>)</label>
+              <input id="setting-refiner-denoise" type="range" min="0.15" max="0.65" step="0.05" value="0.40">
+            </div>
+          </div>
 
-                    <div class="form-group twophase-only remix-only hidden" style="width: 150px;">
-                        <label>Denoising Strength</label>
-                        <input type="number" id="denoise_str" value="0.5" step="0.05" min="0.0" max="1.0">
-                    </div>
+          <div class="setting-card">
+            <div class="setting-card-title">取樣與畫布</div>
+            <div class="field-group">
+              <label for="setting-aspect">畫布尺寸</label>
+              <select id="setting-aspect">
+                <option value="832x1216">直向立繪 832 × 1216</option>
+                <option value="1216x832">橫向插畫 1216 × 832</option>
+                <option value="1024x1024">正方頭像 1024 × 1024</option>
+                <option value="768x1152">輕量直向 768 × 1152</option>
+              </select>
+            </div>
 
-                    <div class="form-group" style="width: 150px;">
-                        <label for="task_name">Task Name</label>
-                        <input type="text" id="task_name" value="Task" placeholder="e.g. CyberpunkGirl" required>
-                    </div>
+            <div class="two-col">
+              <div class="field-group">
+                <label for="setting-sampler">Sampler</label>
+                <select id="setting-sampler">
+                  <option value="Euler a">Euler a</option>
+                  <option value="DPM++ 2M">DPM++ 2M</option>
+                  <option value="DPM++ 2M Karras">DPM++ 2M Karras</option>
+                  <option value="DPM++ 2M SDE">DPM++ 2M SDE</option>
+                  <option value="Euler">Euler</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="setting-scheduler">調度類型</label>
+                <select id="setting-scheduler">
+                  <option value="Automatic">Automatic</option>
+                  <option value="Karras">Karras</option>
+                  <option value="Uniform">Uniform</option>
+                  <option value="Exponential">Exponential</option>
+                  <option value="SGM Uniform">SGM Uniform</option>
+                </select>
+              </div>
+            </div>
 
-                    <div class="form-group" style="width: 150px;">
-                        <label for="total_images">Total Images</label>
-                        <input type="number" id="total_images" value="1" min="1" max="100" required title="Total number of images to generate (will process one by one to save VRAM)">
-                    </div>
-                </div>
-                
-                <!-- Remix Image Upload -->
-                <div class="remix-only hidden">
-                    <div class="form-group">
-                        <label>Base Image for Remix</label>
-                        <div class="upload-zone" id="upload-zone" role="button" tabindex="0" aria-label="Upload base image for Remix mode">
-                            <span id="upload-text">Drag & Drop Image Here or Click to Browse</span>
-                            <img id="upload-preview" class="hidden">
-                            <input type="file" id="file-input" accept="image/*" class="hidden">
-                        </div>
-                    </div>
-                </div>
+            <div class="two-col">
+              <div class="field-group">
+                <label for="setting-steps">Steps</label>
+                <input id="setting-steps" type="number" min="1" max="80" value="22">
+              </div>
+              <div class="field-group">
+                <label for="setting-cfg">CFG Scale</label>
+                <input id="setting-cfg" type="number" min="1" max="20" step="0.5" value="5.5">
+              </div>
+            </div>
 
-                <!-- Modular Prompts -->
-                <div class="prompt-grid">
-                    <div class="form-group">
-                        <label>Global Prompt (通用)</label>
-                        <textarea id="global_prompt" rows="2" required>masterpiece, best quality, yuzusoft, kobuichi, muririn, highres, cinematic lighting, vivid colors, pastel colors, clean lines, soft shading, gem-like eyes, cute, detailed face, delicate features</textarea>
-                    </div>
-                    
-                    <div class="form-group">
-                        <label>Character Prompt (人物/特徵)</label>
-                        <textarea id="char_prompt" rows="2" required>1girl, smile, long hair, medium breasts, (fair skin, smooth skin, clear skin)</textarea>
-                    </div>
+            <div class="two-col">
+              <div class="field-group">
+                <label for="setting-seed">Seed (-1 隨機)</label>
+                <input id="setting-seed" type="number" min="-1" value="-1">
+              </div>
+              <div class="field-group">
+                <label for="setting-denoise">Img2Img 強度 (<span id="denoise-val">0.55</span>)</label>
+                <input id="setting-denoise" type="range" min="0.15" max="0.90" step="0.05" value="0.55">
+              </div>
+            </div>
+          </div>
 
-                    <div class="form-group">
-                        <label>Action Prompt (姿勢/場景)</label>
-                        <textarea id="action_prompt" rows="2" required>looking at viewer, pov, lying, on a beautiful beach, ocean background, daytime, bright sunlight</textarea>
-                    </div>
-                </div>
+          <div class="setting-card">
+            <div class="setting-card-title">高解析度修正 (Hires. fix)</div>
+            <div class="field-group">
+              <label for="setting-hires-mode">高清時機</label>
+              <select id="setting-hires-mode">
+                <option value="final_only">✨ 定稿自動高清（探索輪快畫）</option>
+                <option value="off">關閉</option>
+                <option value="always">每輪皆開 Hires. fix</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="setting-hr-upscaler">放大演算法</label>
+              <select id="setting-hr-upscaler">
+                <option value="R-ESRGAN 4x+ Anime6B">R-ESRGAN 4x+ Anime6B</option>
+                <option value="DAT x2">DAT x2</option>
+                <option value="Latent">Latent</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="setting-hr-scale">放大倍率</label>
+              <select id="setting-hr-scale">
+                <option value="1.5">1.5x</option>
+                <option value="2.0">2.0x</option>
+              </select>
+            </div>
+          </div>
 
-                <div class="form-group">
-                    <label>Negative Prompt</label>
-                    <textarea id="negative_prompt" rows="2" required>backlighting, backlit, silhouette, sweat, sweaty, dark skin, shadows, high contrast, large breasts, thick thighs, (deformed, distorted, disfigured:1.3), poorly drawn, bad anatomy, wrong anatomy, extra limb, missing limb, floating limbs, (mutated hands and fingers:1.4), disconnected limbs, mutation, mutated, ugly, disgusting, blurry, amputation, tattoo, lowres, bad hands, text, error, missing fingers, extra digits, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, out of focus, censorship, old, amateur drawing, odd</textarea>
-                </div>
+          <div class="setting-card">
+            <div class="setting-card-title">輔助修臉修手與進階</div>
+            <label class="toggle-row" title="允許導演依場景自動微調 Steps/CFG、啟用 Forge Couple 多人站位與 ADetailer/CFG-Fix">
+              <input id="setting-ai-auto-tune" type="checkbox" checked>
+              <span>🤖 AI 自動調參與啟用插件（Couple / ADetailer / CFG-Fix）</span>
+            </label>
+            <label class="toggle-row">
+              <input id="setting-adetailer" type="checkbox" checked>
+              <span>啟用 ADetailer 自動精修</span>
+            </label>
+            <div id="ad-models-box" class="ad-chip-grid"></div>
+            <label class="toggle-row">
+              <input id="setting-cfg-fix" type="checkbox">
+              <span>Dynamic Thresholding (CFG-Fix)</span>
+            </label>
+          </div>
 
-                <!-- Expert Mode Options -->
-                <div id="expert-panel" class="hidden" aria-hidden="true">
-                    <div class="form-row">
-                        <div class="form-group half">
-                            <label>Width</label>
-                            <input type="number" id="width" value="832" required>
-                        </div>
-                        <div class="form-group half">
-                            <label>Height</label>
-                            <input type="number" id="height" value="1216" required>
-                        </div>
-                        <div class="form-group half">
-                            <label>Steps</label>
-                            <input type="number" id="steps" value="28" required>
-                        </div>
-                        <div class="form-group half">
-                            <label>CFG Scale</label>
-                            <input type="number" id="cfg_scale" value="5.0" step="0.5" required>
-                        </div>
-                        <div class="form-group half twophase-only hidden">
-                            <label>ControlNet Weight (Phase 2)</label>
-                            <input type="number" id="cn_weight" value="0.7" step="0.1" min="0.0" max="2.0">
-                        </div>
-                        <div class="form-group half">
-                            <label>Anti-Mutant Protection</label>
-                            <div class="checkbox-group" style="flex-wrap: wrap;">
-                                <label><input type="checkbox" id="auto_hires" checked> Auto Hires. fix</label>
-                            </div>
-                        </div>
-                    </div>
-                    
-                    <div class="form-group">
-                        <label>ADetailer (Post-processing)</label>
-                        <div class="checkbox-group">
-                            <label><input type="checkbox" name="ad_modes" value="face" checked> Face (臉部修復)</label>
-                            <label><input type="checkbox" name="ad_modes" value="hand"> Hand (手部修復)</label>
-                            <label><input type="checkbox" name="ad_modes" value="person"> Person (全身細節)</label>
-                            <label><input type="checkbox" name="ad_modes" value="world"> World (背景/環境)</label>
-                        </div>
-                    </div>
-                </div>
+          <div class="setting-card">
+            <div class="setting-card-title">本機 LoRA 掛載</div>
+            <div id="lora-list-box" class="lora-list-box">
+              <span class="insp-empty">連線 Forge 或 ComfyUI 後自動載入本機 LoRA…</span>
+            </div>
+          </div>
 
-                <button type="submit" class="submit-btn" id="submit-btn">
-                    <span class="btn-text">Enqueue Generation Task</span>
-                    <div class="spinner hidden"></div>
-                </button>
-            </form>
+          <div class="setting-card">
+            <div class="setting-card-title">AI 驗收閉環限制</div>
+            <div class="two-col">
+              <div class="field-group">
+                <label for="setting-max-iter">最大迭代輪數</label>
+                <input id="setting-max-iter" type="number" min="1" max="10" value="4">
+              </div>
+              <div class="field-group">
+                <label for="setting-target-score">目標驗收分數</label>
+                <input id="setting-target-score" type="number" min="50" max="99" value="90">
+              </div>
+            </div>
+          </div>
         </div>
 
-        <!-- Bottom Panel: Kanban Board -->
-        <div class="kanban-header" style="display: flex; justify-content: space-between; align-items: center; margin: 1rem 0;">
-            <h2 style="margin: 0; color: var(--text-color);">Generation Queue</h2>
-            <button class="btn" id="btn-open-folder" style="background: var(--surface-color); border: 1px solid var(--border-color); color: var(--text-color); padding: 0.5rem 1rem; border-radius: 6px; cursor: pointer;">📂 Open Outputs Folder</button>
+        <!-- Tab 3: 避雷鎖 + Danbooru + 角色鎖 + 插件顧問 -->
+        <div id="bible-tab" class="insp-body">
+          <div class="setting-card">
+            <div class="setting-card-title">🚫 全域避雷反向提詞（跨畫室生效）</div>
+            <div id="avoid-presets" class="ad-chip-grid">
+              <button type="button" class="avoid-chip" data-tags="large breasts, huge breasts, gigantic breasts">❌ 巨乳</button>
+              <button type="button" class="avoid-chip" data-tags="thick thighs">❌ 粗腿</button>
+              <button type="button" class="avoid-chip" data-tags="dark skin, backlighting, silhouette">❌ 暗膚/逆光</button>
+              <button type="button" class="avoid-chip" data-tags="sweat, sweaty">❌ 汗水</button>
+              <button type="button" class="avoid-chip" data-tags="bodysuit, latex">❌ 緊身衣</button>
+              <button type="button" class="avoid-chip" data-tags="tattoo">❌ 刺青</button>
+            </div>
+            <div class="field-group">
+              <label for="pref-global-neg">永遠排除的反向詞 (Negative Guard)</label>
+              <textarea id="pref-global-neg" rows="3" placeholder="large breasts, thick thighs, ..."></textarea>
+            </div>
+            <div class="field-group">
+              <label for="pref-global-pos">可選固定正向風格前綴</label>
+              <div id="style-presets" class="ad-chip-grid">
+                <button type="button" class="style-chip" data-tags="transparent anime aesthetic, soft natural lighting, delicate lineart, luminous skin">✨ 日系透明感</button>
+                <button type="button" class="style-chip" data-tags="cinematic lighting, dramatic depth of field, volumetric light, filmic composition">🎬 電影光影</button>
+                <button type="button" class="style-chip" data-tags="impasto, painterly illustration, rich brushwork, detailed texture">🖌 厚塗插畫</button>
+                <button type="button" class="style-chip" data-tags="pastel colors, soft watercolor style, dreamy atmosphere, airy lighting">🌸 粉彩水彩</button>
+                <button type="button" class="style-chip" data-tags="cel shading, crisp anime key visual, vibrant colors, clean outlines">⚡ 賽璐璐動畫</button>
+                <button type="button" class="style-chip" data-tags="retro 90s anime aesthetic, subtle film grain, nostalgic warm tones">🎞 復古膠片</button>
+              </div>
+              <input id="pref-global-pos" type="text" placeholder="例如：fair skin, smooth skin, clear skin">
+            </div>
+            <label class="toggle-row">
+              <input id="pref-web-tags" type="checkbox" checked>
+              <span>🌐 導演聯網參考熱門 Danbooru 提示詞</span>
+            </label>
+            <button id="btn-save-prefs" class="btn-send full" type="button">儲存全域避雷與偏好</button>
+            <p id="prefs-saved-note" class="saved-note"></p>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-card-title">🌐 Danbooru 熱門提示詞即時查</div>
+            <div class="inline-field">
+              <input id="tag-search-input" type="text" placeholder="輸入英文詞如 sailor, maid, cat_ears">
+              <button id="btn-tag-search" class="pill-btn" type="button">查詢</button>
+            </div>
+            <div id="tag-search-results" class="tag-results">
+              <span class="insp-empty">查詢結果可直接點擊加入角色鎖！</span>
+            </div>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-card-title">🔒 本畫室角色設定鎖 (Character Bible)</div>
+            <p class="bible-hint">固定單一角色外貌特徵，防止多輪或連環分鏡變臉：</p>
+            <div class="field-group">
+              <label for="bible-title">畫室名稱</label>
+              <input id="bible-title" type="text" maxlength="80" placeholder="例如：白髮貓耳咖啡廳系列">
+            </div>
+            <div class="field-group">
+              <label for="bible-tags">固定角色特徵 (建議英文 Tag)</label>
+              <textarea id="bible-tags" rows="3" placeholder="1girl, solo, silver hair, cat ears, amber eyes"></textarea>
+            </div>
+            <button id="btn-save-bible" class="btn-send full" type="button">儲存角色設定鎖</button>
+            <p id="bible-saved-note" class="saved-note"></p>
+          </div>
+
+          <div class="setting-card">
+            <div class="setting-card-title">🔌 插件推薦顧問（唯讀安全檢查）</div>
+            <div class="inline-field">
+              <input id="plugin-query-input" type="text" placeholder="搜尋功能如 layer, regional, pose">
+              <button id="btn-plugin-search" class="pill-btn" type="button">搜尋推薦</button>
+            </div>
+            <div id="plugin-results-box" class="plugin-box">
+              <span class="insp-empty">按下「搜尋推薦」即可查看你電腦已內建神器與 GitHub 高評價外掛。</span>
+            </div>
+          </div>
         </div>
-        <div class="trello-board">
-            <div class="trello-col glass-panel">
-                <div class="col-header"><h3>⏳ Pending</h3><span class="badge" id="count-pending">0</span></div>
-                <div class="col-body" id="col-pending"></div>
-            </div>
-            <div class="trello-col glass-panel running-col">
-                <div class="col-header"><h3>🚀 Running</h3><span class="badge" id="count-running">0</span></div>
-                <div class="col-body" id="col-running"></div>
-            </div>
-            <div class="trello-col glass-panel">
-                <div class="col-header"><h3>✅ Completed</h3><span class="badge" id="count-completed">0</span></div>
-                <div class="col-body" id="col-completed"></div>
-            </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- 🚨 老闆來了：超逼真 CUDA / PyTorch 推理 CMD 偽裝監控終端 -->
+  <div id="boss-overlay" class="boss-overlay hidden" role="dialog" aria-modal="true" aria-label="Command Prompt">
+    <div class="cmd-window">
+      <div class="cmd-titlebar">
+        <span class="cmd-title">Command Prompt - python -u run_inference.py --device cuda:0</span>
+        <div class="cmd-win-btns">
+          <span class="cmd-win-sym">—</span>
+          <span class="cmd-win-sym">□</span>
+          <button id="btn-exit-boss" class="cmd-close" type="button" title="返回畫室 (或連按兩下 Esc)">×</button>
         </div>
+      </div>
+      <div id="cmd-body" class="cmd-body">
+        <div class="cmd-line">Microsoft Windows [Version 10.0.22631.4460]</div>
+        <div class="cmd-line">(c) Microsoft Corporation. All rights reserved.</div>
+        <div class="cmd-line">&nbsp;</div>
+        <div class="cmd-line">D:\AI\webui&gt; python -u launch.py --api --opt-sdp-attention</div>
+        <div id="cmd-log-lines"></div>
+        <div id="cmd-live-bar" class="cmd-line ok"></div>
+        <div class="cmd-line">D:\AI\webui&gt; <span class="cmd-cursor">_</span></div>
+      </div>
     </div>
+  </div>
 
-    <!-- Modals -->
-    <div id="image-modal" class="modal" role="dialog" aria-modal="true" aria-label="Image preview" tabindex="-1"><span class="close-modal" role="button" tabindex="0" aria-label="Close image preview">&times;</span><img class="modal-content" id="modal-img" alt="Generated image preview"></div>
-    <div id="template-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="template-modal-title" tabindex="-1">
-        <div class="modal-content small-modal">
-            <h3 id="template-modal-title">Save Template</h3>
-            <input type="text" id="template-name" placeholder="Enter template name..." />
-            <div style="margin-top: 1rem; display: flex; gap: 1rem;">
-                <button class="submit-btn" id="confirm-save-template">Save</button>
-                <button class="submit-btn" style="background: var(--surface-color)" id="cancel-save-template">Cancel</button>
-            </div>
-        </div>
-    </div>
+  <!-- 全螢幕大圖 Lightbox -->
+  <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="大圖檢視">
+    <button id="btn-close-lightbox" class="lightbox-close" type="button" aria-label="關閉大圖">✕</button>
+    <img id="lightbox-img" alt="全螢幕圖片預覽">
+  </div>
 
-    <script src="/static/js/main.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

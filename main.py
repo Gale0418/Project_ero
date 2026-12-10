@@ -83,6 +83,7 @@ def main():
         
     gen_opts = {**DEFAULT_GEN_SETTINGS, **story.get("generation_settings", {})}
     models = story.get("models", {})
+    story_refine_mode = story.get("story_refine_mode", "controlnet_txt2img")
     seed_strategy = story.get("seed_strategy", {})
     global_num = seed_strategy.get("global_num_images", 2)
     base_seed = seed_strategy.get("base_seed", -1)
@@ -130,6 +131,24 @@ def main():
     io_executor = ThreadPoolExecutor(max_workers=opt['save_workers'])
     save_futures = []
     draft_save_futures = []
+    executor_stopped = False
+
+    def stop_executor():
+        nonlocal executor_stopped
+        if not executor_stopped:
+            io_executor.shutdown(wait=True)
+            executor_stopped = True
+
+    def finish_pending_saves():
+        stop_executor()
+        wait_for_futures(save_futures)
+
+    def required_model(key):
+        model_name = models.get(key)
+        if not model_name:
+            EvaText.print_alert(f"CRITICAL ERROR: Missing models.{key} in story.json")
+            return None
+        return model_name
 
     def format_lora(items):
         res = ""
@@ -174,7 +193,9 @@ def main():
 
         ensure_dir(remix_root)
         print(f"{EvaText.CYAN}<<< UNIT-FINAL EMERGENCY LAUNCH >>>{EvaText.ENDC}")
-        if not sd.set_model(models["final_model"]):
+        final_model = required_model("final_model")
+        if not final_model or not sd.set_model(final_model):
+            finish_pending_saves()
             return
 
         prefix = story.get('final_prefix', PROMPT_PRESETS['final']['prefix'])
@@ -232,7 +253,9 @@ def main():
         print(f"{EvaText.CYAN}└────────────────────────────────────────────────────────────┘{EvaText.ENDC}")
         
         print(f"{EvaText.CYAN}<<< UNIT-01 LAUNCH >>>{EvaText.ENDC}")
-        if not sd.set_model(models["draft_model"]):
+        draft_model = required_model("draft_model")
+        if not draft_model or not sd.set_model(draft_model):
+            finish_pending_saves()
             return
 
         scenes = story.get("scenes", [])
@@ -260,8 +283,8 @@ def main():
                 with OtakuSpinner(" COMPILING KINETIC VECTORS...") as _:
                     resp = sd.txt2img(
                         prompt=prompt, negative_prompt=negative, seed=current_seed,
-                        steps=20, width=gen_opts["draft_width"], height=gen_opts["draft_height"],
-                        batch_size=batch, cfg_scale=7, sampler_name="Euler a"
+                        steps=gen_opts["draft_steps"], width=gen_opts["draft_width"], height=gen_opts["draft_height"],
+                        batch_size=batch, cfg_scale=gen_opts["draft_cfg"], sampler_name=gen_opts["draft_sampler"]
                     )
                 
                 imgs = resp.get("images", [])
@@ -291,7 +314,9 @@ def main():
         print(f"{EvaText.CYAN}<<< UNIT-02 LAUNCH >>>{EvaText.ENDC}")
         
         # 修正: 斷行處理
-        if not sd.set_model(models["final_model"]):
+        final_model = required_model("final_model")
+        if not final_model or not sd.set_model(final_model):
+            finish_pending_saves()
             return
 
         ad_keys = story.get("ad_modes", story.get("active_adetailers", ["face"]))
@@ -321,15 +346,25 @@ def main():
                     init_img = base64.b64encode(f.read()).decode()
 
                 with OtakuSpinner(f" #{i+1} REWRITING HISTORY LOGS...") as _:
-                    resp = sd.img2img(
-                        init_image_b64=init_img, prompt=prompt, negative_prompt=negative, seed=current_seed,
-                        width=gen_opts["final_width"], height=gen_opts["final_height"],
-                        steps=gen_opts["steps"], cfg_scale=gen_opts["final_cfg"],
-                        denoising_strength=gen_opts["final_denoise"], sampler_name=gen_opts["sampler"],
-                        use_dt=story.get("use_dt", True), adetailer_args=ad_args,
-                        controlnet_name=models.get("controlnet_openpose", None), controlnet_img=init_img,
-                        cn_weight=CN_CONFIG_STORY["weight"], cn_end=CN_CONFIG_STORY["guidance_end"]
-                    )
+                    common_args = {
+                        "prompt": prompt, "negative_prompt": negative, "seed": current_seed,
+                        "width": gen_opts["final_width"], "height": gen_opts["final_height"],
+                        "steps": gen_opts["steps"], "cfg_scale": gen_opts["final_cfg"],
+                        "sampler_name": gen_opts["sampler"], "use_dt": story.get("use_dt", True),
+                        "adetailer_args": ad_args, "controlnet_name": models.get("controlnet_openpose", None),
+                        "controlnet_img": init_img, "cn_weight": CN_CONFIG_STORY["weight"],
+                        "cn_end": CN_CONFIG_STORY["guidance_end"],
+                    }
+                    if story_refine_mode == "controlnet_txt2img":
+                        resp = sd.txt2img(**common_args)
+                    elif story_refine_mode == "img2img":
+                        resp = sd.img2img(
+                            init_image_b64=init_img,
+                            denoising_strength=gen_opts["final_denoise"],
+                            **common_args,
+                        )
+                    else:
+                        raise ValueError(f"Unknown story_refine_mode: {story_refine_mode}")
                 
                 imgs = resp.get("images", [])
                 info = extract_infotext(resp.get("info", ""))
@@ -339,8 +374,7 @@ def main():
             pbar.close()
 
     EvaText.print_system("SAVING BATTLE DATA...")
-    io_executor.shutdown(wait=True)
-    wait_for_futures(save_futures)
+    finish_pending_saves()
     elapsed = time.time() - start_time
     m, s = divmod(elapsed, 60)
     

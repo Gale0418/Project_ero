@@ -97,8 +97,14 @@ CN_CONFIG_STORY = {"weight": 0.8, "guidance_end": 0.8}
 # ADetailer 模型設定
 AD_PRESETS = {
     "face": {"ad_model": "face_yolov8n.pt", "ad_prompt": "beautiful detailed face, anime eyes, blush", "ad_denoising_strength": 0.4},
-    "hand": {"ad_model": "hand_yolov8n.pt", "ad_prompt": "perfect hands, 5 fingers", "ad_negative_prompt": "extra fingers, missing fingers, mutated hands", "ad_denoising_strength": 0.35},
+    "hand": {
+        "ad_model": "hand_yolov8n.pt",
+        "ad_prompt": "detailed hands, 5 fingers, natural wrist, graceful fingers",
+        "ad_negative_prompt": "extra fingers, missing fingers, mutated hands, broken wrist, twisted arm, deformed wrist, fused fingers, bad hands",
+        "ad_denoising_strength": 0.42,
+    },
     "person": {"ad_model": "person_yolov8n-seg.pt", "ad_prompt": "highly detailed outfit, masterpiece body", "ad_denoising_strength": 0.3},
+    "world": {"ad_model": "yolov8x-worldv2.pt", "ad_prompt": "highly detailed background, masterpiece scenery", "ad_denoising_strength": 0.3},
 }
 
 DT_DEFAULT_ARGS = [True, 7.0, 99.5, "Cosine Up", 4, "Cosine Up", 4, 0, 100]

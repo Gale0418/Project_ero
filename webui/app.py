@@ -1,648 +1,583 @@
-import sys
+"""FastAPI application for Project Ero — Atelier."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+import ctypes
+import json
 import os
 from pathlib import Path
-import threading
-import time
-import base64
-import uuid
-import json
+import queue
 import subprocess
-import tempfile
-from PIL import Image, ImageDraw
-import io
+import sys
+from typing import Any
+from urllib.parse import urlparse
 
-# Add project root to sys.path
-BASE_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(BASE_DIR))
-
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, field_validator
-from typing import Optional
-import uvicorn
-import requests
+from pydantic import BaseModel, Field
 
-from core.client import SDClient
-from core.utils import ensure_dir, save_image, extract_infotext, smart_process_tags
-from core.settings import AD_PRESETS
-from webui.job_history import normalize_loaded_job
+from .agent_loop import AtelierOrchestrator, EventBroker, RunRequest
+from .config import (
+    APP_TITLE,
+    APP_VERSION,
+    DEFAULT_TARGET_SCORE,
+    LOCAL_CLIENT_HOSTS,
+    MAX_ITERATIONS_CAP,
+    MAX_STORYBOARD_SCENES,
+    STATIC_DIR,
+    WEBUI_HOST,
+    WEBUI_PORT,
+)
+from .engines import ComfyUIEngine, SDWebUIEngine
+from .llm_service import GemmaService
+from .plugin_advisor import search_recommended_plugins
+from .preferences import PreferencesStore
+from .session_store import SessionStore
+from .system_monitor import apply_background_priority, get_low_priority_mode, get_resource_snapshot
+from .tag_search import search_danbooru_tags
 
-APP_VERSION = "v2.1"
-WEBUI_HOST = os.getenv("PROJECT_ERO_HOST", "127.0.0.1")
-WEBUI_PORT = int(os.getenv("PROJECT_ERO_PORT", "8000"))
-PROJECT_ERO_AUTH_TOKEN = os.getenv("PROJECT_ERO_AUTH_TOKEN", "").strip()
-AUTH_HEADER_NAME = "X-Project-Ero-Token"
-MAX_INIT_IMAGE_BYTES = 20 * 1024 * 1024
-MAX_INIT_IMAGE_BASE64_LENGTH = ((MAX_INIT_IMAGE_BYTES * 4) // 3) + 4
-LOCAL_CLIENT_HOSTS = {"127.0.0.1", "::1", "localhost", "testclient"}
-
-app = FastAPI(title=f"Project Ero WebUI {APP_VERSION}")
-
-# Directory setup
-STATIC_DIR = Path(__file__).resolve().parent / "static"
-DATA_DIR = Path(__file__).resolve().parent / "data"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def resolve_runtime_dir(preferred: Path, fallback_name: str) -> Path:
-    try:
-        ensure_dir(preferred)
-        return preferred
-    except PermissionError:
-        fallback = Path(tempfile.gettempdir()) / "project_ero" / fallback_name
-        ensure_dir(fallback)
-        return fallback
-
-
-OUTPUT_DIR = resolve_runtime_dir(BASE_DIR / "outputs" / "webui_jobs", "webui_jobs")
-DRAFT_DIR = resolve_runtime_dir(BASE_DIR / "outputs" / "draft_temp", "draft_temp")
-REMIX_DIR = resolve_runtime_dir(BASE_DIR / "outputs" / "remix_inputs", "remix_inputs")
-
-ensure_dir(STATIC_DIR)
-ensure_dir(DATA_DIR)
-
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-TEMPLATES_FILE = DATA_DIR / "templates.json"
-
-# Job Queue & State
-job_queue_list = []  # List of job_ids (replaces queue.Queue)
-jobs = {}  # job_id -> dict with job details
-jobs_lock = threading.Lock() # Protects jobs dict AND job_queue_list
-templates_lock = threading.Lock()
-
-sd = SDClient()
-
-
-def is_local_client(request: Request) -> bool:
-    client_host = getattr(request.client, "host", None)
-    return bool(client_host) and client_host in LOCAL_CLIENT_HOSTS
-
-
-@app.middleware("http")
-async def enforce_api_auth(request: Request, call_next):
-    if not request.url.path.startswith("/api/"):
-        return await call_next(request)
-    if is_local_client(request):
-        return await call_next(request)
-    if request.url.path == "/api/open-folder":
-        return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-    token = request.headers.get(AUTH_HEADER_NAME)
-    if not PROJECT_ERO_AUTH_TOKEN or token != PROJECT_ERO_AUTH_TOKEN:
-        return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-    return await call_next(request)
-
-# Helper to load/save jobs with lock
-def save_job_unlocked(job_id):
-    if job_id not in jobs:
+def _open_in_file_manager(target_path: Path, *, select_file: bool = False) -> None:
+    """Open Windows Explorer cleanly with SW_SHOWNORMAL, selecting target file when present."""
+    resolved = target_path.resolve()
+    norm = os.path.normpath(str(resolved))
+    if sys.platform == "win32":
+        shell32 = getattr(getattr(ctypes, "windll", None), "shell32", None)
+        if shell32 is not None:
+            shell32.ShellExecuteW.restype = ctypes.c_void_p
+        if select_file and resolved.is_file():
+            if shell32 is not None:
+                rc = shell32.ShellExecuteW(None, "open", "explorer.exe", f'/select,"{norm}"', None, 1)
+                if (rc or 0) > 32:
+                    return
+            os.startfile(os.path.normpath(str(resolved.parent)))
+            return
+        if shell32 is not None:
+            rc = shell32.ShellExecuteW(None, "open", norm, None, None, 1)
+            if (rc or 0) > 32:
+                return
+        os.startfile(norm)
         return
-    job_file = OUTPUT_DIR / f"{job_id}.json"
-    # Never write massive base64 strings to history JSON
-    job_copy = dict(jobs[job_id])
-    req_copy = dict(job_copy["request"])
-    if req_copy.get("init_image"):
-        req_copy["init_image"] = "<saved_to_disk>"
-    job_copy["request"] = req_copy
-    
-    with open(job_file, "w", encoding="utf-8") as f:
-        json.dump(job_copy, f, ensure_ascii=False, indent=2)
+    subprocess.Popen(["xdg-open", norm])
 
-def set_job_status(job_id, status, phase_text=None, error=None):
-    with jobs_lock:
-        if job_id in jobs:
-            jobs[job_id]["status"] = status
-            if phase_text is not None:
-                jobs[job_id]["phase_text"] = phase_text
-            if error is not None:
-                jobs[job_id]["error"] = error
-            save_job_unlocked(job_id)
 
-def load_history():
-    print("Scanning for job history...")
-    with jobs_lock:
-        for json_file in OUTPUT_DIR.glob("*.json"):
-            try:
-                with open(json_file, "r", encoding="utf-8") as f:
-                    job_data, changed = normalize_loaded_job(json.load(f))
-                    jobs[job_data["id"]] = job_data
-                    if changed:
-                        save_job_unlocked(job_data["id"])
-            except Exception as e:
-                print(f"Failed to load {json_file.name}: {e}")
-    print(f"Loaded {len(jobs)} jobs from history.")
+class LLMStartBody(BaseModel):
+    device_mode: str = Field(default="cpu", pattern="^(cpu|hybrid|vulkan)$")
+    enable_vision: bool = True
+    wait_ready: bool = False
 
-load_history()
 
-class JobRequest(BaseModel):
-    mode: str = "standard" # standard, twophase, remix
-    task_name: str = "Task"
-    model: str
-    final_model: Optional[str] = None
-    global_prompt: str
-    char_prompt: str
-    action_prompt: str
-    negative_prompt: str
-    steps: int = Field(default=28, ge=1, le=80)
+class SessionCreateBody(BaseModel):
+    title: str = Field(default="新繪圖工作坊", max_length=80)
+    character_bible: str = Field(default="", max_length=2000)
+
+
+class CharacterUpdateBody(BaseModel):
+    character_bible: str = Field(default="", max_length=2000)
+    title: str | None = Field(default=None, max_length=80)
+
+
+class MessageBody(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    mode: str = Field(default="auto_loop", pattern="^(auto_loop|single|chat|tournament|storyboard)$")
+    engine_id: str = Field(default="sd_webui", pattern="^(sd_webui|comfyui)$")
+    model: str = Field(default="", max_length=260)
     width: int = Field(default=832, ge=256, le=2048)
     height: int = Field(default=1216, ge=256, le=2048)
-    cfg_scale: float = 5.0
-    denoise_str: float = 0.5
-    cn_weight: float = 0.7
-    total_images: int = Field(default=1, ge=1, le=8)
-    auto_hires: bool = True
-    auto_outpaint: bool = False
-    ad_modes: list[str] = []
-    init_image: Optional[str] = None
-
-    @field_validator("init_image")
-    @classmethod
-    def validate_init_image_size(cls, value):
-        if value and len(value) > MAX_INIT_IMAGE_BASE64_LENGTH:
-            raise ValueError("init_image exceeds 20MB limit")
-        return value
-
-class TemplateItem(BaseModel):
-    name: str
-    global_prompt: str
-    char_prompt: str
-    action_prompt: str
-    negative_prompt: str
-
-class MoveRequest(BaseModel):
-    new_index: int
-
-def is_sdxl_model(model_name):
-    if not model_name: return False
-    return any(kw in model_name.lower() for kw in ["xl", "pony", "noobai", "illustrious", "animagine"])
-
-def get_vae_for_model(model_name):
-    return "sdxl_vae.safetensors" if is_sdxl_model(model_name) else "anime.vae.pt"
-
-def get_controlnet_model_for_base(model_name):
-    is_xl = is_sdxl_model(model_name)
-    try:
-        res = requests.get(f"{sd.base_url}/controlnet/model_list", timeout=10)
-        if res.status_code == 200:
-            models = res.json().get("model_list", [])
-            for m in models:
-                m_lower = m.lower()
-                if "openpose" in m_lower:
-                    if is_xl and ("xl" in m_lower or "sdxl" in m_lower):
-                        return m
-                    elif not is_xl and "xl" not in m_lower and "sdxl" not in m_lower:
-                        return m
-    except Exception:
-        pass
-    return "thibaud_xl_openpose [...]" if is_xl else "control_v11p_sd15_openpose"
+    steps: int = Field(default=26, ge=1, le=80)
+    cfg_scale: float = Field(default=5.5, ge=1.0, le=20.0)
+    sampler: str = Field(default="Euler a", max_length=64)
+    scheduler: str = Field(default="Automatic", max_length=64)
+    vae: str = Field(default="auto", max_length=260)
+    clip_skip: int = Field(default=0, ge=0, le=4)
+    seed: int = Field(default=-1, ge=-1)
+    max_iterations: int = Field(default=4, ge=1, le=MAX_ITERATIONS_CAP)
+    target_score: int = Field(default=DEFAULT_TARGET_SCORE, ge=50, le=99)
+    scene_count: int = Field(default=4, ge=2, le=MAX_STORYBOARD_SCENES)
+    use_adetailer: bool = True
+    adetailer_models: list[str] = Field(default_factory=lambda: ["face_yolov8n.pt", "hand_yolov8n.pt"])
+    hires_mode: str = Field(default="final_only", pattern="^(off|final_only|always)$")
+    hr_scale: float = Field(default=1.5, ge=1.1, le=2.5)
+    hr_upscaler: str = Field(default="R-ESRGAN 4x+ Anime6B", max_length=120)
+    hr_steps: int = Field(default=15, ge=1, le=60)
+    hr_denoise: float = Field(default=0.45, ge=0.1, le=0.8)
+    use_cfg_fix: bool = False
+    use_expert_council: bool = False
+    ai_auto_tune: bool = False
+    clarify_before_draw: bool = False
+    skip_clarify: bool = False
+    clarify_round: int = Field(default=0, ge=0, le=10)
+    original_request: str | None = Field(default=None, max_length=4000)
+    clarify_answers: list[dict[str, str]] = Field(default_factory=list)
+    loras: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    base_version_id: str | None = Field(default=None, max_length=64)
+    reference_image_b64: str | None = Field(default=None, max_length=12_000_000)
+    denoise: float = Field(default=0.55, ge=0.1, le=1.0)
+    refiner_model: str = Field(default="", max_length=260)
+    refiner_denoise: float = Field(default=0.40, ge=0.15, le=0.65)
 
 
-def worker():
-    print("Worker thread started...")
-    while True:
-        job_id = None
-        with jobs_lock:
-            if job_queue_list:
-                job_id = job_queue_list.pop(0)
-        
-        if job_id is None:
-            time.sleep(1)
-            continue
-        
-        # Double check if job still exists (could be deleted while in queue)
-        with jobs_lock:
-            if job_id not in jobs or jobs[job_id]["status"] != "Pending":
-                continue
-            req = jobs[job_id]["request"]
-            
-        set_job_status(job_id, "Running", "Starting...")
-        
+class UpscaleBody(BaseModel):
+    engine_id: str = Field(default="sd_webui", pattern="^(sd_webui|comfyui)$")
+    mode: str = Field(default="extras", pattern="^(extras|sd_upscale)$")
+    upscaler: str = Field(default="R-ESRGAN 4x+ Anime6B", max_length=120)
+    scale: float = Field(default=2.0, ge=1.1, le=4.0)
+    denoise: float = Field(default=0.35, ge=0.1, le=0.65)
+
+
+class RepairDetailsBody(BaseModel):
+    engine_id: str = Field(default="sd_webui", pattern="^(sd_webui|comfyui)$")
+    target: str = Field(default="hand_face", pattern="^(hand_face|hand|face)$")
+
+
+class OpenFolderBody(BaseModel):
+    version_id: str | None = Field(default=None, max_length=64)
+
+
+class PriorityBody(BaseModel):
+    low_priority: bool = True
+
+
+class PreferencesUpdateBody(BaseModel):
+    global_negative: str | None = Field(default=None, max_length=4000)
+    global_positive_prefix: str | None = Field(default=None, max_length=2000)
+    enable_web_tag_lookup: bool | None = None
+
+
+def create_app(
+    *,
+    store: SessionStore | None = None,
+    llm: GemmaService | None = None,
+    engines: dict[str, Any] | None = None,
+    prefs: PreferencesStore | None = None,
+) -> FastAPI:
+    session_store = store or SessionStore()
+    llm_service = llm or GemmaService()
+    prefs_store = prefs or PreferencesStore()
+    engine_map = engines or {
+        "sd_webui": SDWebUIEngine(),
+        "comfyui": ComfyUIEngine(),
+    }
+    broker = EventBroker()
+    orchestrator = AtelierOrchestrator(
+        session_store, llm_service, engine_map, broker=broker, prefs=prefs_store
+    )
+    status_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="atelier-status")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        yield
+        orchestrator.cancel_run()
+        llm_service.stop()
+        status_pool.shutdown(wait=False)
+
+    app = FastAPI(title=APP_TITLE, version=APP_VERSION, lifespan=lifespan)
+    app.state.store = session_store
+    app.state.llm = llm_service
+    app.state.prefs = prefs_store
+    app.state.engines = engine_map
+    app.state.broker = broker
+    app.state.orchestrator = orchestrator
+
+    @app.middleware("http")
+    async def local_only_guard(request: Request, call_next):
+        client_host = request.client.host if request.client else ""
+        if client_host not in LOCAL_CLIENT_HOSTS:
+            return JSONResponse(status_code=403, content={"detail": "Local access only"})
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            origin = request.headers.get("origin")
+            if origin is not None:
+                if origin == "null":
+                    return JSONResponse(status_code=403, content={"detail": "Cross-origin write blocked"})
+                orig_host = (urlparse(origin).hostname or "").lower()
+                if orig_host not in {"127.0.0.1", "localhost", "::1"}:
+                    return JSONResponse(status_code=403, content={"detail": "Cross-origin write blocked"})
+        return await call_next(request)
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        index_path = STATIC_DIR / "index.html"
+        if not index_path.is_file():
+            raise HTTPException(status_code=404, detail="index.html missing")
+        return FileResponse(index_path)
+
+    @app.get("/api/status")
+    def api_status() -> dict[str, Any]:
+        f_res = status_pool.submit(get_resource_snapshot)
+        f_llm = status_pool.submit(llm_service.status)
+        f_eng = {eid: status_pool.submit(eng.check_health) for eid, eng in engine_map.items()}
         try:
-            mode = req.get("mode", "standard")
-            task_name = req.get("task_name", "Task").strip() or "Task"
-            # Ensure task name is safe for filesystem
-            task_name = "".join(c for c in task_name if c.isalnum() or c in (' ', '-', '_')).rstrip() or "Task"
-            
-            full_prompt = ", ".join(filter(bool, [req["global_prompt"], req["char_prompt"], req["action_prompt"]]))
-            ad_args = [AD_PRESETS[k] for k in req["ad_modes"] if k in AD_PRESETS]
+            res_dict = f_res.result(timeout=6.0).to_dict()
+        except Exception:
+            res_dict = {}
+        try:
+            llm_dict = f_llm.result(timeout=6.0)
+        except Exception as exc:
+            llm_dict = {"online": False, "loading": False, "vision_enabled": False, "last_error": str(exc)}
+        eng_dicts: dict[str, Any] = {}
+        for eid, fut in f_eng.items():
+            try:
+                eng_dicts[eid] = fut.result(timeout=6.0).to_dict()
+            except Exception as exc:
+                eng_dicts[eid] = {"engine_id": eid, "online": False, "error": str(exc)}
+        return {
+            "app": APP_TITLE,
+            "version": APP_VERSION,
+            "resources": res_dict,
+            "llm": llm_dict,
+            "engines": eng_dicts,
+            "preferences": prefs_store.get(),
+            "active_run": orchestrator.get_active_run(),
+            "low_priority": get_low_priority_mode(),
+        }
 
-            print(f"[{job_id}] Mode: {mode.upper()} | Model: {req['model']} | Total Images: {req.get('total_images', 1)}")
+    @app.post("/api/system/priority")
+    def api_set_priority(body: PriorityBody) -> dict[str, Any]:
+        return apply_background_priority(body.low_priority)
 
-            # Load remix init_image
-            init_img_b64 = None
-            if mode == "remix":
-                img_path = REMIX_DIR / f"{job_id}.png"
-                if img_path.exists():
-                    with open(img_path, "rb") as f:
-                        init_img_b64 = base64.b64encode(f.read()).decode('utf-8')
-                elif req.get("init_image") and req["init_image"] != "<saved_to_disk>":
-                    init_img_b64 = req["init_image"]
-                
-                if not init_img_b64:
-                    raise Exception("No init image found for Remix mode on disk or in request.")
+    @app.get("/api/preferences")
+    def api_get_preferences() -> dict[str, Any]:
+        return prefs_store.get()
 
-            # ==============================
-            # STANDARD MODE
-            # ==============================
-            if mode == "standard":
-                if not sd.set_model(req["model"]): raise Exception("Failed to load model")
-                target_vae = get_vae_for_model(req["model"])
-                
-                # Check Auto Hires limits
-                model_name = req.get("model", "")
-                is_xl = is_sdxl_model(model_name)
-                is_flux = "flux" in model_name.lower()
-                safe_pixels = 1200000 if is_xl else 500000
-                current_pixels = req["width"] * req["height"]
-                
-                txt2img_kwargs = {}
-                base_w = req["width"]
-                base_h = req["height"]
-                
-                do_outpaint = req.get("auto_outpaint", False) and req["width"] != req["height"]
-                
-                if do_outpaint:
-                    base_w = 1024 if is_xl else 512
-                    base_h = 1024 if is_xl else 512
-                elif req.get("auto_hires", True) and current_pixels > safe_pixels:
-                    set_job_status(job_id, "Running", "Resolution exceeds safe limit. Engaging Auto Hires. fix...")
-                    target_pixels = (1024 * 1024) if is_xl else (512 * 512)
-                    ratio = req["width"] / req["height"]
-                    base_h = int(math.sqrt(target_pixels / ratio))
-                    base_w = int(ratio * base_h)
-                    base_w = (base_w + 4) // 8 * 8
-                    base_h = (base_h + 4) // 8 * 8
-                    
-                    txt2img_kwargs = {
-                        "enable_hr": True,
-                        "hr_scale": 2.0,
-                        "hr_upscaler": "R-ESRGAN 4x+ Anime6B",
-                        "hr_second_pass_steps": 15,
-                        "denoising_strength": 0.55,
-                        "hr_resize_x": req["width"],
-                        "hr_resize_y": req["height"],
-                        "hr_additional_modules": [],
-                    }
-                
-                total_images = req.get("total_images", 1)
-                resp = sd.txt2img(
-                    prompt=full_prompt, negative_prompt=req["negative_prompt"],
-                    steps=req["steps"], width=base_w, height=base_h,
-                    cfg_scale=req["cfg_scale"], batch_size=1, n_iter=total_images,
-                    sampler_name="Euler a", seed=-1, override_settings={"sd_vae": target_vae},
-                    adetailer_args=ad_args if ad_args else None,
-                    **txt2img_kwargs
-                )
-                
-                imgs = resp.get("images", [])
-                info_text = extract_infotext(resp.get("info"))
-                
-                with jobs_lock:
-                    jobs[job_id]["total_images"] = total_images
-                    for idx, b64_img in enumerate(imgs):
-                        filename = f"{task_name}_{job_id}_{idx+1:04d}.png"
-                        save_image(b64_img, OUTPUT_DIR / filename, info_text=info_text)
-                        jobs[job_id]["image_urls"].append(f"/api/images/{filename}")
-
-            # ==============================
-            # TWO-PHASE MODE
-            # ==============================
-            elif mode == "twophase":
-                # Phase 1
-                if not req.get("final_model"): raise Exception("Final model not selected for Two-Phase mode.")
-                if not sd.set_model(req["model"]): raise Exception("Failed to load Draft model")
-                
-                set_job_status(job_id, "Running", "Phase 1: Generating Draft...")
-                
-                draft_w = (req["width"] // 2) // 8 * 8
-                draft_h = (req["height"] // 2) // 8 * 8
-                
-                draft_resp = sd.txt2img(
-                    prompt=full_prompt, negative_prompt=req["negative_prompt"],
-                    steps=20, width=draft_w, height=draft_h,
-                    cfg_scale=req["cfg_scale"], batch_size=1, n_iter=req.get("total_images", 1),
-                    sampler_name="Euler a", seed=-1, override_settings={"sd_vae": get_vae_for_model(req["model"])}
-                )
-                draft_imgs = draft_resp.get("images", [])
-                
-                set_job_status(job_id, "Running", "Phase 1 ✓ → Phase 2 Running...")
-                
-                # Check for cancellation before switching models
-                with jobs_lock:
-                    if jobs[job_id]["status"] == "Canceling":
-                        raise Exception("Canceled by user")
-
-                # Phase 2
-                if not sd.set_model(req["final_model"]): raise Exception("Failed to load Final model")
-                
-                cn_model = get_controlnet_model_for_base(req["final_model"])
-
-                for idx, draft_b64 in enumerate(draft_imgs):
-                    with jobs_lock:
-                        if jobs[job_id]["status"] == "Canceling":
-                            raise Exception("Canceled by user")
-
-                    draft_file = DRAFT_DIR / f"{job_id}_draft_{idx}.png"
-                    save_image(draft_b64, draft_file)
-
-                    refine_resp = sd.img2img(
-                        init_image_b64=draft_b64,
-                        prompt=full_prompt, negative_prompt=req["negative_prompt"],
-                        steps=req["steps"], width=req["width"], height=req["height"],
-                        cfg_scale=req["cfg_scale"], denoising_strength=req["denoise_str"],
-                        sampler_name="Euler a", override_settings={"sd_vae": get_vae_for_model(req["final_model"])},
-                        adetailer_args=ad_args if ad_args else None,
-                        controlnet_name=cn_model,
-                        controlnet_img=draft_b64,
-                        cn_weight=req["cn_weight"],
-                        cn_end=0.6,
-                        batch_size=1, n_iter=1
-                    )
-                    imgs = refine_resp.get("images", [])
-                    info_text = extract_infotext(refine_resp.get("info"))
-                    
-                    if imgs:
-                        filename = f"{task_name}_{job_id}_{idx+1:04d}.png"
-                        save_image(imgs[0], OUTPUT_DIR / filename, info_text=info_text)
-                        with jobs_lock:
-                            jobs[job_id]["image_urls"].append(f"/api/images/{filename}")
-                    
-                    if draft_file.exists():
-                        try:
-                            draft_file.unlink()
-                        except Exception:
-                            pass
-
-            # ==============================
-            # REMIX MODE
-            # ==============================
-            elif mode == "remix":
-                set_job_status(job_id, "Running", "Interrogating image tags...")
-                
-                raw_tags = sd.interrogate(init_img_b64, model="deepdanbooru")
-                processed_tags = smart_process_tags(raw_tags, req["char_prompt"], 1.0)
-                remix_prompt = f"{req['global_prompt']}, {processed_tags}, {req['char_prompt']}, {req['action_prompt']}"
-                
-                set_job_status(job_id, "Running", f"Generating Remix (Total: {req.get('total_images', 1)})...")
-                
-                if not sd.set_model(req["model"]): raise Exception("Failed to load Target model")
-
-                remix_resp = sd.img2img(
-                    init_image_b64=init_img_b64,
-                    prompt=remix_prompt, negative_prompt=req["negative_prompt"],
-                    steps=req["steps"], width=req["width"], height=req["height"],
-                    cfg_scale=req["cfg_scale"], denoising_strength=req["denoise_str"],
-                    sampler_name="Euler a", seed=-1, override_settings={"sd_vae": get_vae_for_model(req["model"])},
-                    adetailer_args=ad_args if ad_args else None,
-                    batch_size=1, n_iter=req.get("total_images", 1)
-                )
-                imgs = remix_resp.get("images", [])
-                info_text = extract_infotext(remix_resp.get("info"))
-                
-                for idx, b64_img in enumerate(imgs):
-                    filename = f"{task_name}_{job_id}_{idx+1:04d}.png"
-                    save_image(b64_img, OUTPUT_DIR / filename, info_text=info_text)
-                    with jobs_lock:
-                        jobs[job_id]["image_urls"].append(f"/api/images/{filename}")
-
-            # Check if any images were saved or if it was canceled
-            with jobs_lock:
-                was_canceled = jobs[job_id]["status"] == "Canceling"
-                success = len(jobs[job_id]["image_urls"]) > 0
-                
-            if was_canceled:
-                set_job_status(job_id, "Canceled", error="Canceled by user")
-            elif success:
-                set_job_status(job_id, "Completed", phase_text="")
-            else:
-                set_job_status(job_id, "Failed", error="No image returned by SD WebUI")
-                
-        except Exception as e:
-            # Prevent deadlock: set_job_status handles locking internally
-            was_canceled = False
-            with jobs_lock:
-                if job_id in jobs and jobs[job_id]["status"] == "Canceling":
-                    was_canceled = True
-                    
-            if was_canceled:
-                set_job_status(job_id, "Canceled", error="Canceled by user")
-            else:
-                set_job_status(job_id, "Failed", error=str(e))
-            print(f"[{job_id}] Error: {e}")
-
-# Start background worker
-worker_thread = threading.Thread(target=worker, daemon=True)
-worker_thread.start()
-
-@app.get("/")
-def read_root():
-    return FileResponse(str(STATIC_DIR / "index.html"))
-
-@app.get("/api/status")
-def get_status():
-    if sd.check_connection():
-        return {"status": "online"}
-    return {"status": "offline"}
-
-@app.post("/api/start-sd")
-def start_sd():
-    if sd.check_connection():
-        return {"status": "already online"}
-    try:
-        import subprocess
-        subprocess.Popen(
-            ["cmd.exe", "/c", "start", "webui-user.bat"],
-            cwd=r"D:\AI\webui"
+    @app.put("/api/preferences")
+    def api_put_preferences(body: PreferencesUpdateBody) -> dict[str, Any]:
+        return prefs_store.update(
+            global_negative=body.global_negative,
+            global_positive_prefix=body.global_positive_prefix,
+            enable_web_tag_lookup=body.enable_web_tag_lookup,
         )
-        return {"status": "started"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/api/progress")
-def get_progress():
-    try:
-        r = requests.get(f"{sd.api_url}/progress", timeout=2)
-        if r.status_code == 200:
-            return r.json()
-    except Exception:
-        pass
-    return {"progress": 0.0, "eta_relative": 0.0, "current_image": None}
+    @app.get("/api/tags/search")
+    def api_search_tags(q: str = "", limit: int = 12) -> dict[str, Any]:
+        safe_limit = max(1, min(50, int(limit)))
+        tags = search_danbooru_tags(q, limit=safe_limit)
+        return {"query": q, "tags": tags}
 
-@app.get("/api/models")
-def get_models():
-    if not sd.check_connection():
-        raise HTTPException(status_code=500, detail="WebUI is offline")
-    try:
-        r = requests.get(f"{sd.api_url}/sd-models", timeout=10)
-        r.raise_for_status()
-        models_list = r.json()
-        return [m["title"] for m in models_list]
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    @app.get("/api/plugins/discover")
+    def api_plugins_discover(q: str = "", limit: int = 8) -> dict[str, Any]:
+        safe_limit = max(1, min(30, int(limit)))
+        return search_recommended_plugins(query=q, limit=safe_limit)
 
-@app.get("/api/templates")
-def get_templates():
-    with templates_lock:
-        if not TEMPLATES_FILE.exists():
-            return []
-        with open(TEMPLATES_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-
-@app.post("/api/templates")
-def save_template(tmpl: TemplateItem):
-    with templates_lock:
-        templates = []
-        if TEMPLATES_FILE.exists():
-            with open(TEMPLATES_FILE, "r", encoding="utf-8") as f:
-                templates = json.load(f)
-
-        for t in templates:
-            if t["name"] == tmpl.name:
-                t["global_prompt"] = tmpl.global_prompt
-                t["char_prompt"] = tmpl.char_prompt
-                t["action_prompt"] = tmpl.action_prompt
-                t["negative_prompt"] = tmpl.negative_prompt
-                break
-        else:
-            templates.append(tmpl.dict())
-
-        with open(TEMPLATES_FILE, "w", encoding="utf-8") as f:
-            json.dump(templates, f, ensure_ascii=False, indent=2)
-    return {"status": "ok"}
-
-@app.post("/api/jobs")
-def create_job(req: JobRequest):
-    job_id = str(uuid.uuid4())[:8]
-    
-    if req.init_image:
+    @app.get("/api/sessions/{session_id}/contact-sheet")
+    def api_session_contact_sheet(session_id: str, limit: int = 4) -> Response:
         try:
-            img_data = base64.b64decode(req.init_image, validate=True)
-            with open(REMIX_DIR / f"{job_id}.png", "wb") as f:
-                f.write(img_data)
-            req.init_image = "<saved_to_disk>"
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid image format: {e}")
+            png_bytes = orchestrator.export_session_contact_sheet(session_id, limit=limit)
+            return Response(
+                content=png_bytes,
+                media_type="image/png",
+                headers={"Content-Disposition": f'attachment; filename="{session_id}_contact_sheet.png"'},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    with jobs_lock:
-        jobs[job_id] = {
-            "id": job_id,
-            "status": "Pending",
-            "phase_text": "",
-            "request": req.dict(),
-            "created_at": time.time(),
-            "image_urls": [],
-            "error": None
-        }
-        job_queue_list.append(job_id)
-        save_job_unlocked(job_id)
+    @app.post("/api/sessions/{session_id}/export-lora-dataset")
+    def api_export_lora_dataset(session_id: str) -> dict[str, Any]:
+        try:
+            return orchestrator.export_lora_dataset(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    return {"job_id": job_id, "status": "Pending"}
+    @app.post("/api/llm/start")
+    def api_llm_start(body: LLMStartBody) -> dict[str, Any]:
+        try:
+            return llm_service.start(
+                device_mode=body.device_mode,
+                enable_vision=body.enable_vision,
+                wait_ready=body.wait_ready,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-@app.post("/api/jobs/{job_id}/retry")
-def retry_job(job_id: str):
-    with jobs_lock:
-        if job_id not in jobs:
-            raise HTTPException(status_code=404, detail="Job not found")
-        old_req = dict(jobs[job_id]["request"])
-        
-    new_job_id = str(uuid.uuid4())[:8]
-    
-    old_img_path = REMIX_DIR / f"{job_id}.png"
-    new_img_path = REMIX_DIR / f"{new_job_id}.png"
-    if old_img_path.exists():
-        import shutil
-        shutil.copy(old_img_path, new_img_path)
-    
-    with jobs_lock:
-        jobs[new_job_id] = {
-            "id": new_job_id,
-            "status": "Pending",
-            "phase_text": "",
-            "request": old_req,
-            "created_at": time.time(),
-            "image_urls": [],
-            "error": None
-        }
-        job_queue_list.append(new_job_id)
-        save_job_unlocked(new_job_id)
-        
-    return {"job_id": new_job_id, "status": "Pending"}
+    @app.post("/api/sessions/{session_id}/versions/{version_id}/repair-details")
+    def api_repair_details(session_id: str, version_id: str, body: RepairDetailsBody) -> dict[str, Any]:
+        try:
+            ver = orchestrator.repair_details_version(
+                session_id=session_id,
+                version_id=version_id,
+                engine_id=body.engine_id,
+                target=body.target,
+            )
+            return {"ok": True, "version": ver}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except InterruptedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-@app.delete("/api/jobs/{job_id}")
-def delete_job(job_id: str):
-    with jobs_lock:
-        if job_id not in jobs:
-            raise HTTPException(status_code=404, detail="Job not found")
-        
-        status = jobs[job_id]["status"]
-        
-        if status == "Pending":
-            if job_id in job_queue_list:
-                job_queue_list.remove(job_id)
-            jobs[job_id]["status"] = "Canceled"
-            jobs[job_id]["error"] = "Canceled by user"
-            save_job_unlocked(job_id)
-            return {"status": "canceled"}
-            
-        elif status == "Running":
-            jobs[job_id]["status"] = "Canceling"
-            save_job_unlocked(job_id)
+    @app.post("/api/sessions/{session_id}/open-folder")
+    def api_open_folder(session_id: str, body: OpenFolderBody | None = None) -> dict[str, Any]:
+        try:
+            session = session_store.get_session(session_id)
+            img_dir = session_store.images_dir(session_id)
+            vid = body.version_id if body else None
+            if vid:
+                ver = next((v for v in session.get("versions", []) if v.get("version_id") == vid), None)
+                if ver and ver.get("filename"):
+                    target_path = session_store.get_image_path(session_id, ver["filename"])
+                    _open_in_file_manager(target_path, select_file=True)
+                    return {"ok": True, "path": str(target_path)}
+            _open_in_file_manager(img_dir, select_file=False)
+            return {"ok": True, "path": str(img_dir)}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/llm/stop")
+    def api_llm_stop() -> dict[str, Any]:
+        return llm_service.stop()
+
+    @app.post("/api/engines/{engine_id}/launch")
+    def api_engine_launch(engine_id: str) -> dict[str, Any]:
+        eng = engine_map.get(engine_id)
+        if eng is None:
+            raise HTTPException(status_code=404, detail="Unknown engine")
+        ok, msg = eng.launch_local()
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+        return {"ok": True, "message": msg}
+
+    @app.get("/api/engines/{engine_id}/models")
+    def api_engine_models(engine_id: str) -> dict[str, Any]:
+        eng = engine_map.get(engine_id)
+        if eng is None:
+            raise HTTPException(status_code=404, detail="Unknown engine")
+        status = eng.check_health()
+        return status.to_dict()
+
+    @app.get("/api/sessions")
+    def api_list_sessions() -> dict[str, Any]:
+        sessions = session_store.list_sessions()
+        if not sessions:
+            first = session_store.create_session()
+            sessions = [
+                {
+                    "session_id": first["session_id"],
+                    "title": first["title"],
+                    "created_at": first["created_at"],
+                    "updated_at": first["updated_at"],
+                    "message_count": 0,
+                    "version_count": 0,
+                    "best_version_id": None,
+                    "cover_url": None,
+                }
+            ]
+        return {"sessions": sessions}
+
+    @app.post("/api/sessions")
+    def api_create_session(body: SessionCreateBody) -> dict[str, Any]:
+        return session_store.create_session(title=body.title, character_bible=body.character_bible)
+
+    @app.get("/api/sessions/{session_id}")
+    def api_get_session(session_id: str) -> dict[str, Any]:
+        try:
+            return session_store.get_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/sessions/{session_id}")
+    def api_delete_session(session_id: str) -> dict[str, Any]:
+        try:
+            ok = orchestrator.delete_session_safe(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"ok": True}
+
+    @app.patch("/api/sessions/{session_id}/character")
+    def api_update_character(session_id: str, body: CharacterUpdateBody) -> dict[str, Any]:
+        try:
+            return session_store.update_character_bible(
+                session_id, body.character_bible, title=body.title
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/message")
+    def api_send_message(session_id: str, body: MessageBody) -> dict[str, Any]:
+        ref_b64 = body.reference_image_b64
+        if ref_b64 and "," in ref_b64 and ref_b64.startswith("data:"):
+            ref_b64 = ref_b64.split(",", 1)[1]
+
+        req = RunRequest(
+            session_id=session_id,
+            message=body.message,
+            mode=body.mode,
+            engine_id=body.engine_id,
+            model=body.model,
+            width=body.width,
+            height=body.height,
+            steps=body.steps,
+            cfg_scale=body.cfg_scale,
+            sampler=body.sampler,
+            scheduler=body.scheduler,
+            vae=body.vae,
+            clip_skip=body.clip_skip,
+            seed=body.seed,
+            max_iterations=body.max_iterations,
+            target_score=body.target_score,
+            scene_count=body.scene_count,
+            use_adetailer=body.use_adetailer,
+            adetailer_models=body.adetailer_models,
+            hires_mode=body.hires_mode,
+            hr_scale=body.hr_scale,
+            hr_upscaler=body.hr_upscaler,
+            hr_steps=body.hr_steps,
+            hr_denoise=body.hr_denoise,
+            use_cfg_fix=body.use_cfg_fix,
+            use_expert_council=body.use_expert_council,
+            ai_auto_tune=body.ai_auto_tune,
+            clarify_before_draw=body.clarify_before_draw,
+            skip_clarify=body.skip_clarify,
+            clarify_round=body.clarify_round,
+            original_request=body.original_request,
+            clarify_answers=body.clarify_answers,
+            loras=body.loras,
+            base_version_id=body.base_version_id,
+            reference_image_b64=ref_b64,
+            denoise=body.denoise,
+            refiner_model=body.refiner_model,
+            refiner_denoise=body.refiner_denoise,
+        )
+        try:
+            run_id = orchestrator.start_run(req)
+            return {"ok": True, "run_id": run_id}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def api_cancel_run(run_id: str) -> dict[str, Any]:
+        ok = orchestrator.cancel_run(run_id=run_id)
+        return {"ok": ok}
+
+    @app.post("/api/sessions/{session_id}/versions/{version_id}/select-best")
+    def api_select_best(session_id: str, version_id: str) -> dict[str, Any]:
+        try:
+            ver = session_store.select_best_version(session_id, version_id)
+            broker.publish(session_id, "best_changed", {"version_id": version_id})
+            return {"ok": True, "version": ver}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/versions/{version_id}/upscale")
+    def api_upscale_version(session_id: str, version_id: str, body: UpscaleBody) -> dict[str, Any]:
+        try:
+            ver = orchestrator.upscale_version(
+                session_id=session_id,
+                version_id=version_id,
+                engine_id=body.engine_id,
+                mode=body.mode,
+                upscaler=body.upscaler,
+                scale=body.scale,
+                denoise=body.denoise,
+            )
+            return {"ok": True, "version": ver}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except InterruptedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/images/{filename}")
+    def api_get_image(session_id: str, filename: str) -> FileResponse:
+        try:
+            path = session_store.get_image_path(session_id, filename)
+            return FileResponse(
+                path,
+                media_type="image/png",
+                headers={"Cache-Control": "private, max-age=86400, immutable"},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/events")
+    async def api_session_events(session_id: str, request: Request) -> StreamingResponse:
+        try:
+            session_store.get_session(session_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        sub_q = broker.subscribe(session_id)
+
+        async def event_stream():
+            idle_ticks = 0
             try:
-                requests.post(f"{sd.api_url}/interrupt", timeout=5)
-            except Exception:
-                pass
-            return {"status": "canceling"}
-            
-        else:
-            # Delete completed/failed/canceled job from disk
-            try:
-                (OUTPUT_DIR / f"{job_id}.json").unlink()
-            except Exception:
-                pass
-            del jobs[job_id]
-            return {"status": "deleted"}
+                yield f"event: ready\ndata: {json.dumps({'session_id': session_id})}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.to_thread(sub_q.get, True, 1.5)
+                        idle_ticks = 0
+                        evt_type = evt.get("type", "message")
+                        yield f"event: {evt_type}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                    except queue.Empty:
+                        idle_ticks += 1
+                        if idle_ticks >= 10:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
+            finally:
+                broker.unsubscribe(session_id, sub_q)
 
-@app.post("/api/jobs/{job_id}/move")
-def move_job(job_id: str, payload: MoveRequest):
-    with jobs_lock:
-        if job_id not in job_queue_list:
-            raise HTTPException(status_code=400, detail="Job is not in pending queue")
-        
-        current_idx = job_queue_list.index(job_id)
-        job_queue_list.pop(current_idx)
-        
-        new_idx = max(0, min(payload.new_index, len(job_queue_list)))
-        job_queue_list.insert(new_idx, job_id)
-        
-    return {"status": "moved"}
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
-@app.post("/api/open-folder")
-def open_folder():
-    if os.name == 'nt':
-        os.startfile(str(OUTPUT_DIR))
-    else:
-        import subprocess
-        subprocess.Popen(['xdg-open', str(OUTPUT_DIR)])
-    return {"status": "opened"}
+    return app
 
-@app.get("/api/jobs")
-def get_jobs():
-    with jobs_lock:
-        # Sort so pending jobs reflect queue order, others by creation time
-        def get_sort_key(job):
-            if job["status"] == "Pending" and job["id"] in job_queue_list:
-                # Top priority, sort by queue index
-                return (0, job_queue_list.index(job["id"]))
-            return (1, -job["created_at"]) # Newest first for others
-            
-        return sorted(list(jobs.values()), key=get_sort_key)
 
-@app.get("/api/images/{filename}")
-def get_image(filename: str):
-    output_root = OUTPUT_DIR.resolve()
-    file_path = (OUTPUT_DIR / filename).resolve()
-    if file_path.is_relative_to(output_root) and file_path.exists() and file_path.is_file():
-        return FileResponse(str(file_path))
-    raise HTTPException(status_code=404, detail="Image not found")
+app = create_app()
 
 if __name__ == "__main__":
-    uvicorn.run("app:app", host=WEBUI_HOST, port=WEBUI_PORT, reload=True)
+    import uvicorn
+
+    uvicorn.run("webui.app:app", host=WEBUI_HOST, port=WEBUI_PORT, reload=False)

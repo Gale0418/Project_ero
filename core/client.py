@@ -5,7 +5,7 @@ from core.settings import WEBUI_API_URL, DT_DEFAULT_ARGS, CONTROLNET_MODULE
 from core.utils import OtakuSpinner, EvaText
 
 class SDClient:
-    def __init__(self, base_url=WEBUI_API_URL, request_timeout=900, max_retries=3, retry_delay=3, model_timeout=300):
+    def __init__(self, base_url=WEBUI_API_URL, request_timeout=None, max_retries=3, retry_delay=3, model_timeout=300):
         self.base_url = base_url
         self.api_url = f"{base_url}/sdapi/v1"
         self.request_timeout = request_timeout
@@ -59,12 +59,18 @@ class SDClient:
 
     def set_model(self, model_name):
         current = self.get_options().get("sd_model_checkpoint", "")
-        if model_name in current:
+        model_clean = model_name.split(" [")[0].strip()
+        current_clean = current.split(" [")[0].strip()
+        if model_clean == current_clean or model_clean in current or current_clean in model_name:
+            try:
+                requests.post(f"{self.api_url}/options", json={"sd_vae": "Automatic"}, timeout=5)
+            except Exception:
+                pass
             return True
 
         print(f"🔄 DEPLOYING UNIT: [{model_name}] ...")
         try:
-            r = requests.post(f"{self.api_url}/options", json={"sd_model_checkpoint": model_name}, timeout=10)
+            r = requests.post(f"{self.api_url}/options", json={"sd_model_checkpoint": model_name, "sd_vae": "Automatic"}, timeout=10)
             r.raise_for_status()
         except requests.exceptions.ReadTimeout:
             # Model loading may outlive the HTTP response window. Poll below.
@@ -80,7 +86,9 @@ class SDClient:
                 r = requests.get(f"{self.api_url}/options", timeout=10)
                 r.raise_for_status()
                 opts = r.json()
-                if model_name in opts.get("sd_model_checkpoint", ""):
+                opt_checkpoint = opts.get("sd_model_checkpoint", "")
+                opt_clean = opt_checkpoint.split(" [")[0].strip()
+                if model_clean == opt_clean or model_clean in opt_checkpoint or opt_clean in model_name:
                     print("\r                                         ", end="\r") 
                     return True
             except requests.exceptions.RequestException:
@@ -115,35 +123,57 @@ class SDClient:
                 return model
         return None
 
-    def txt2img(self, prompt, **kwargs):
-        payload = {"prompt": prompt, **kwargs}
-        return self._post_with_retry(f"{self.api_url}/txt2img", payload)
-
-    def img2img(self, init_image_b64, prompt, adetailer_args=None, controlnet_name=None, controlnet_img=None, use_dt=False, cn_weight=1.0, cn_end=1.0, **kwargs):
-        alwayson_scripts = dict(kwargs.pop("alwayson_scripts", {}))
+    def _build_alwayson_scripts(self, adetailer_args=None, controlnet_name=None, controlnet_img=None, controlnet_mask=None, use_dt=False, cn_weight=1.0, cn_end=1.0, cn_module=None, alwayson_scripts=None):
+        alwayson_scripts = dict(alwayson_scripts or {})
         if adetailer_args:
             alwayson_scripts["ADetailer"] = {"args": adetailer_args}
-        
+
         if controlnet_name:
             real_model = self.find_controlnet_model(controlnet_name)
             if not real_model:
                 raise ValueError(f"ControlNet model not found: {controlnet_name}")
-            alwayson_scripts["ControlNet"] = {
-                "args": [{
-                    "enabled": True,
-                    "module": CONTROLNET_MODULE,
-                    "model": real_model,
-                    "weight": cn_weight,
-                    "guidance_end": cn_end,
-                    "image": controlnet_img or init_image_b64, 
-                    "resize_mode": "Crop and Resize",
-                    "pixel_perfect": True,
-                    "control_mode": "Balanced",
-                }]
+            if not controlnet_img:
+                raise ValueError("ControlNet image is required")
+            cn_arg = {
+                "enabled": True,
+                "module": cn_module if cn_module else CONTROLNET_MODULE,
+                "model": real_model,
+                "weight": cn_weight,
+                "guidance_end": cn_end,
+                "image": controlnet_img,
+                "resize_mode": "Crop and Resize",
+                "pixel_perfect": True,
+                "control_mode": "Balanced",
             }
-        
+            if controlnet_mask:
+                cn_arg["mask"] = controlnet_mask
+                
+            alwayson_scripts["ControlNet"] = {
+                "args": [cn_arg]
+            }
+
         if use_dt:
             alwayson_scripts["Dynamic Thresholding (CFG Scale Fix)"] = {"args": DT_DEFAULT_ARGS}
-        
+
+        return alwayson_scripts
+
+    def txt2img(self, prompt, adetailer_args=None, controlnet_name=None, controlnet_img=None, use_dt=False, cn_weight=1.0, cn_end=1.0, **kwargs):
+        alwayson_scripts = self._build_alwayson_scripts(
+            adetailer_args=adetailer_args, controlnet_name=controlnet_name,
+            controlnet_img=controlnet_img, use_dt=use_dt,
+            cn_weight=cn_weight, cn_end=cn_end,
+            alwayson_scripts=kwargs.pop("alwayson_scripts", {}),
+        )
+        payload = {"prompt": prompt, "alwayson_scripts": alwayson_scripts, **kwargs}
+        return self._post_with_retry(f"{self.api_url}/txt2img", payload)
+
+    def img2img(self, init_image_b64, prompt, adetailer_args=None, controlnet_name=None, controlnet_img=None, use_dt=False, cn_weight=1.0, cn_end=1.0, cn_module=None, **kwargs):
+        alwayson_scripts = dict(kwargs.pop("alwayson_scripts", {}))
+        alwayson_scripts = self._build_alwayson_scripts(
+            adetailer_args=adetailer_args, controlnet_name=controlnet_name,
+            controlnet_img=controlnet_img or init_image_b64, controlnet_mask=kwargs.get("mask"), use_dt=use_dt,
+            cn_weight=cn_weight, cn_end=cn_end, cn_module=cn_module,
+            alwayson_scripts=alwayson_scripts,
+        )
         payload = {"init_images": [init_image_b64], "prompt": prompt, "alwayson_scripts": alwayson_scripts, **kwargs}
         return self._post_with_retry(f"{self.api_url}/img2img", payload)

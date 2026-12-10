@@ -1,17 +1,14 @@
 {
   "_desc_project": "專案名稱，會影響輸出資料夾的命名",
-  "project_name": "Dreamsprite_miko_direct",
-  
+  "project_name": "Erotic_Backgrounds",
   "_desc_models": "指定各階段使用的模型檔名 (需包含 .safetensors)",
   "models": {
     "draft_model": "animagine-xl-4.0-opt.safetensors",
     "final_model": "animagine-xl-4.0-opt.safetensors",
     "controlnet_openpose": "xinsir"
   },
-
   "_desc_refine": "controlnet_txt2img 只將草稿當姿勢來源；img2img 則會繼承草稿像素。正式輸出預設使用前者。",
   "story_refine_mode": "controlnet_txt2img",
-
   "_desc_remix": "Remix 模式設定。conflict_keywords 可手動指定要刪除的 Tag (如 ['hair'] )，若留空則只降低權重",
   "remix_settings": {
     "user_prompt_weight": 1.5,
@@ -19,44 +16,217 @@
     "denoising_strength": 0.6,
     "conflict_keywords": []
   },
-
   "_desc_gen": "若想覆蓋 settings.py 的預設長寬，可在這裡指定",
   "generation_settings": {
-    "draft_width": 832,
-    "draft_height": 1216,
+    "draft_width": 1344,
+    "draft_height": 768,
     "draft_steps": 28,
     "draft_cfg": 5.0,
     "draft_sampler": "Euler a",
-    "final_width": 832,
-    "final_height": 1216,
+    "final_width": 1344,
+    "final_height": 768,
     "final_cfg": 5.0,
     "steps": 28,
     "sampler": "Euler a"
   },
-
   "_desc_seed": "base_seed 設為 -1 代表全隨機，否則會固定種子以利重現",
   "seed_strategy": {
     "global_num_images": 1,
     "base_seed": -1
   },
-
-  "ad_modes": ["face", "hand", "person"],
+  "ad_modes": [
+    "face",
+    "hand",
+    "person"
+  ],
   "draft_loras": [],
   "final_loras": [],
-
-  "draft_prefix": "masterpiece, high score, great score, absurdres, safe, anime style, detailed background,",
-  "draft_negative": "lowres, bad anatomy, bad hands, text, error, missing finger, extra digits, fewer digits, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, blurry,",
-  "final_prefix": "masterpiece, high score, great score, absurdres, safe, anime style, detailed background,",
-  "final_negative": "lowres, bad anatomy, bad hands, text, error, missing finger, extra digits, fewer digits, cropped, worst quality, low quality, low score, bad score, average score, signature, watermark, username, blurry,",
-
+  "draft_prefix": "masterpiece, best quality, yuzusoft, kobuichi, muririn, highres, cinematic lighting, vivid colors, pastel colors, clean lines, soft shading, gem-like eyes, cute, detailed face, delicate features, (fair skin, smooth skin, clear skin), nsfw, explicit, detailed background,",
+  "draft_negative": "multiple girls, backlighting, backlit, silhouette, sweat, sweaty, bodysuit, latex, bodypaint, leotard, dark skin, shadows, high contrast, large breasts, thick thighs, (deformed, distorted, disfigured:1.3), poorly drawn, bad anatomy, wrong anatomy, extra limb, missing limb, floating limbs, (mutated hands and fingers:1.4), disconnected limbs, mutation, mutated, ugly, disgusting, blurry, amputation, tattoo, lowres, bad hands, text, error, missing fingers, extra digits, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, out of focus, censorship, old, amateur drawing, odd,",
+  "final_prefix": "masterpiece, best quality, yuzusoft, kobuichi, muririn, highres, cinematic lighting, vivid colors, pastel colors, clean lines, soft shading, gem-like eyes, cute, detailed face, delicate features, (fair skin, smooth skin, clear skin), nsfw, explicit, detailed background,",
+  "final_negative": "multiple girls, backlighting, backlit, silhouette, sweat, sweaty, bodysuit, latex, bodypaint, leotard, dark skin, shadows, high contrast, large breasts, thick thighs, (deformed, distorted, disfigured:1.3), poorly drawn, bad anatomy, wrong anatomy, extra limb, missing limb, floating limbs, (mutated hands and fingers:1.4), disconnected limbs, mutation, mutated, ugly, disgusting, blurry, amputation, tattoo, lowres, bad hands, text, error, missing fingers, extra digits, fewer digits, cropped, worst quality, low quality, normal quality, jpeg artifacts, signature, watermark, username, out of focus, censorship, old, amateur drawing, odd,",
   "_desc_header": "人物特徵的基本 Prompt，會自動加到所有場景前",
-  "character_header": "1girl, solo, adult woman, (shrine maiden outfit, miko, white kosode, red hakama:1.2), (black hair, ponytail:1.1), cute face, delicate expression, looking at viewer,",
-
+  "character_header": "1girl, 1boy, petite, medium breasts, (shrine maiden outfit, miko, white kosode, red hakama:1.2, open clothes), (black hair, long straight hair:1.1), beautiful detailed black eyes, cute face, delicate expression, looking at viewer,",
   "scenes": [
     {
-      "scene_id": "Scene_Miko_Helper",
+      "scene_id": "erotic_entry_1",
       "num_images": 1,
-      "prompt": "standing at shinto shrine office, nighttime, lantern light, holding shinto amulet, serene smile, gentle lighting, detailed background"
+      "prompt": "smile, dreamscape, nighttime, dark japanese room, tatami, dim lighting, tense atmosphere, close distance, blush, seduction, looking up, deep shadow, detailed background"
+    },
+    {
+      "scene_id": "erotic_entry_2",
+      "num_images": 1,
+      "prompt": "smile, dreamscape, nighttime, shinto shrine gate, torii, cherry blossoms, paper lanterns, gentle breeze, looking at viewer, detailed background"
+    },
+    {
+      "scene_id": "erotic_entry_3",
+      "num_images": 1,
+      "prompt": "smile, dreamscape, nighttime, shinto shrine office, miko counter, paper lanterns, soft glow, looking at viewer, detailed background"
+    },
+    {
+      "scene_id": "erotic_landmine_1",
+      "num_images": 1,
+      "prompt": "angry, frowning, glaring, nighttime, dark shrine, heavily blushing, sweating, distressed, grabbed, wall slam, extreme close up, erotic atmosphere, wet clothes"
+    },
+    {
+      "scene_id": "erotic_landmine_2",
+      "num_images": 1,
+      "prompt": "angry, glaring, nighttime, dark shinto shrine gate, torii, heavy rain, deep shadows, distressed expression, detailed background"
+    },
+    {
+      "scene_id": "erotic_landmine_3",
+      "num_images": 1,
+      "prompt": "angry, frowning, nighttime, dark shrine office, dim light flickering, shadow casting, upset expression, detailed background"
+    },
+    {
+      "scene_id": "erotic_curtain_missionary_1",
+      "num_images": 1,
+      "prompt": "pov, from above, light smile, open mouth, blush, wince, missionary, on bed, grabbing bed sheets, legs up, sex, nipples, veiny penis, clitoris, vaginal, penetration, pussy juice, navel, m legs, on back, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_missionary_2",
+      "num_images": 1,
+      "prompt": "pov, from above, close up, looking at viewer, heavy blush, wince, missionary, on bed, fingers intertwined, holding hands, open clothes, sex, nipples, veiny penis, vaginal, penetration, cum in pussy, saliva"
+    },
+    {
+      "scene_id": "erotic_curtain_missionary_3",
+      "num_images": 1,
+      "prompt": "pov, from above, ecstasy, open mouth, wince, missionary, on bed, hugging partner, legs high, sex, nipples, veiny penis, vaginal, penetration, cum, pussy juice, sweat, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_doggy_1",
+      "num_images": 1,
+      "prompt": "pov, from behind, side view, wince, blush, doggy style, kneeling, hands and knees, looking back at viewer, back arched, red hakama open, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_doggy_2",
+      "num_images": 1,
+      "prompt": "pov, from behind, close up, wince, blush, biting lip, doggy style, grabbed hips, back arched, head down, sex, nipples, veiny penis, vaginal, penetration, cum in pussy, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_doggy_3",
+      "num_images": 1,
+      "prompt": "pov, from behind, wince, blush, looking back over shoulder, doggy style, hands on wall, standing kneeling, sex, nipples, veiny penis, vaginal, penetration, pussy juice, butt"
+    },
+    {
+      "scene_id": "erotic_curtain_cowgirl_1",
+      "num_images": 1,
+      "prompt": "pov, from below, looking down at viewer, light smile, open mouth, blush, cowgirl position, straddling, riding partner, on bed, open clothes, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_cowgirl_2",
+      "num_images": 1,
+      "prompt": "pov, from below, looking down, blush, wince, cowgirl position, straddling, riding partner, holding partner's shoulders, back arched, sex, nipples, veiny penis, vaginal, penetration, cum, sweat"
+    },
+    {
+      "scene_id": "erotic_curtain_cowgirl_3",
+      "num_images": 1,
+      "prompt": "pov, from below, head thrown back, ecstasy, open mouth, blush, cowgirl position, straddling, riding partner, grabbing sheets, sex, nipples, veiny penis, vaginal, penetration, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_cowgirl_1",
+      "num_images": 1,
+      "prompt": "pov, from behind, reverse cowgirl position, straddling, back facing camera, looking back over shoulder, blush, wince, on bed, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_cowgirl_2",
+      "num_images": 1,
+      "prompt": "pov, from behind, close up, reverse cowgirl position, riding partner, back arched, hands on bed, looking back, wince, blush, sex, nipples, veiny penis, vaginal, penetration, cum, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_cowgirl_3",
+      "num_images": 1,
+      "prompt": "pov, from behind, reverse cowgirl position, head down, grabbing partner's legs, wince, blush, sex, nipples, veiny penis, vaginal, penetration, cum, butt, sweat"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_lotus_1",
+      "num_images": 1,
+      "prompt": "pov, front view, reverse lotus position, sitting on lap, back against partner's chest, partner's hands grabbing breasts, looking at viewer, open mouth, blush, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_lotus_2",
+      "num_images": 1,
+      "prompt": "pov, front view, reverse lotus position, sitting on partner, leaning back, partner hugging waist from behind, looking up, ecstasy, blush, sex, nipples, veiny penis, vaginal, penetration, cum"
+    },
+    {
+      "scene_id": "erotic_curtain_reverse_lotus_3",
+      "num_images": 1,
+      "prompt": "pov, front view, reverse lotus position, sitting on partner, holding hands, partner caressing hips, blush, wince, sex, nipples, veiny penis, vaginal, penetration, pussy juice"
+    },
+    {
+      "scene_id": "erotic_curtain_standing_1",
+      "num_images": 1,
+      "prompt": "pov, side view, standing position, lift up, train bento style, legs wrapped around waist, holding partner's neck, looking at viewer, blush, wince, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_standing_2",
+      "num_images": 1,
+      "prompt": "pov, front view, standing position, lifted up, back against wall, wall support, looking down, wince, blush, sex, nipples, veiny penis, vaginal, penetration, cum, sweat"
+    },
+    {
+      "scene_id": "erotic_curtain_standing_3",
+      "num_images": 1,
+      "prompt": "pov, side view, standing position, train bento style, holding partner tightly, open mouth, wince, blush, sex, nipples, veiny penis, vaginal, penetration, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_over_edge_1",
+      "num_images": 1,
+      "prompt": "pov, from behind, over the edge position, leaning over bed edge, hands on bed, feet on floor, rear entry, looking back, blush, wince, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_over_edge_2",
+      "num_images": 1,
+      "prompt": "pov, from behind, close up, over the edge position, leaning over sofa edge, grabbed waist, back arched, biting lip, blush, wince, sex, nipples, veiny penis, vaginal, penetration, cum, butt"
+    },
+    {
+      "scene_id": "erotic_curtain_over_edge_3",
+      "num_images": 1,
+      "prompt": "pov, from behind, over the edge position, leaning over bed, looking back over shoulder, ecstasy, blush, sex, nipples, veiny penis, vaginal, penetration, cum, butt, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_spooning_1",
+      "num_images": 1,
+      "prompt": "pov, side view, spooning position, side lying, rear entry, hugging from behind, kissing, blush, wince, on bed, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_spooning_2",
+      "num_images": 1,
+      "prompt": "pov, side view, spooning position, side lying, partner holding waist, looking back, light smile, blush, sex, nipples, veiny penis, vaginal, penetration, cum, sweat"
+    },
+    {
+      "scene_id": "erotic_curtain_spooning_3",
+      "num_images": 1,
+      "prompt": "pov, side view, spooning position, side lying, intertwined legs, wince, blush, ecstasy, sex, nipples, veiny penis, vaginal, penetration, cum in pussy, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_m_legs_1",
+      "num_images": 1,
+      "prompt": "pov, from above, M-leg position, legs folded to chest, knees near chest, holding legs wide open, looking at viewer, blush, wince, sex, nipples, veiny penis, clitoris, vaginal, penetration, pussy juice, m legs, on back, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_m_legs_2",
+      "num_images": 1,
+      "prompt": "pov, from above, M-leg position, legs held high by partner, looking up, ecstasy, open mouth, wince, blush, sex, nipples, veiny penis, vaginal, penetration, cum in pussy, on back"
+    },
+    {
+      "scene_id": "erotic_curtain_m_legs_3",
+      "num_images": 1,
+      "prompt": "pov, from above, M-shape legs, wide open, grabbing sheets, wince, blush, sex, nipples, veiny penis, vaginal, penetration, pussy juice, on back, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_lotus_1",
+      "num_images": 1,
+      "prompt": "pov, side view, lotus position, sitting face to face, tight hug, legs wrapped around waist, kissing, saliva, blush, wince, sex, nipples, veiny penis, vaginal, penetration, clitoris, pussy juice, motion lines"
+    },
+    {
+      "scene_id": "erotic_curtain_lotus_2",
+      "num_images": 1,
+      "prompt": "pov, side view, lotus position, sitting face to face, looking into each other's eyes, light smile, blush, holding hands, sex, nipples, veiny penis, vaginal, penetration, cum"
+    },
+    {
+      "scene_id": "erotic_curtain_lotus_3",
+      "num_images": 1,
+      "prompt": "pov, side view, lotus position, sitting face to face, forehead against forehead, wince, blush, ecstasy, open mouth, sex, nipples, veiny penis, vaginal, penetration, pussy juice, motion lines"
     }
   ]
 }

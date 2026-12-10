@@ -1,157 +1,46 @@
-# 🎨 自動色圖姬 (Project Ero)
-### Your Personal 2D Assembly Line
+# 🎨 Project Ero — Atelier（印刷畫室工作檯）
 
-> "Why fix images by hand one by one when you can code a factory to mass-produce your waifus?" (｀・ω・´)b
-
-## 📖 Introduction
-This is an automation script based on **Stable Diffusion WebUI (Forge/A1111)**.
-It's designed to solve the fatigue of "manual clicking." utilizing a default **Two-Stage Pipeline**, it automatically handles the process from "Composition Draft" to "Polished Final," and supports batch processing for sequential storytelling images.
-
-## ⚙️ Core Workflow
-
-The system follows a **Draft -> Final** logic:
-
-1.  **Phase 1: Draft**
-    *   Quick generation for composition and general lighting.
-    *   *Recommended Models:* Models with strong structural understanding (e.g., Pony based) to ensure the anatomy doesn't break.
-2.  **Phase 2: Final**
-    *   Uses the draft as a base, locks the skeleton with **ControlNet**, and performs an img2img refinement.
-    *   *Recommended Models:* Aesthetic-focused models (e.g., NoobAI) to give it that polished, airy anime look.
-
-> (｀・ω・´) **Pro Tip**: The default config is `Pony (Structure)` -> `NoobAI (Aesthetics)`. This combo yields accurate anatomy with a refined art style. However, you can swap these for ANY models you like in `story.json`. Check your WebUI, copy the full filename (e.g., `ponyDiffusionV6XL_v6StartWithThisOne.safetensors`), and paste it!
-
-## 🖼️ Demo (SFW / Safe for Public Viewing -u-)
-
-| Phase 1: Draft | Phase 2: Final |
-| :---: | :---: |
-| <img src="https://pimg.1px.tw/blog/gale/album/101348418/844824872680195389.png" width="400" alt="Draft Example"> | <img src="https://pimg.1px.tw/blog/gale/album/101348418/844824876677369019.png" width="400" alt="Final Example"> |
-| *Composition & pose* | *The models you like* |
-
-## 🧩 Auto Prompt Assembly & Story Flow
-
-No need to write a wall of text every time! The script automatically assembles prompts from three sources:
-
-    [1. Quality Tags] + [2. Character Config] + [3. Scene Description]
-
-1.  **Quality Tags (Prefix)**: Defined in settings/json (handles `masterpiece, best quality...`).
-2.  **Character Config (Header)**: Defined in `story.json` (handles `1girl, black hair...`).
-3.  **Scene Description**: Defined in the `scenes` list. **This is the core workflow!**
-
-### 🎬 How to write the story
-You can define the flow of your image generation in the `scenes` list. Want a longer story? Just copy-paste the block and add more scenes!
-
-
-    "scenes": [
-    {
-      "scene_id": "Scene_01_Wakeup",
-      "num_images": 5,  // You can override the global count per scene
-      "prompt": "waking up in bed, stretching, messy hair, morning light"
-    },
-    {
-      "scene_id": "Scene_02_School",
-      "num_images": 5,
-      "prompt": "standing in classroom, holding a book, looking out the window"
-    },
-    {
-      "scene_id": "Scene_03_Date",
-      "prompt": "sitting in a cafe, drinking tea, smiling at viewer"
-    }
-    // (｀・ω・´)b Add as many scenes as you like! The factory never stops!
-    ]
-> **Note**: If you switch models (e.g., from Pony to SD1.5), remember to update `draft_prefix` or `final_prefix` in `story.json`. Old spells (like `score_9`) won't work on other models!
-
-## 🚀 Getting Started
-
-### 1. Requirements
-*   **Python 3.10+** installed.
-*   SD WebUI running with the `--api` argument.
-*   ControlNet (recommend `dw_openpose_full`) & ADetailer installed.
-
-### 2. Write Your Script
-Open `data/story.json`. This is where the magic happens:
-*   **`project_name`**: Output folder name (images go to `outputs/YourProject`).
-*   **`models`**: Define your Draft and Final model filenames.
-*   **`character_header`**: Define your waifu's appearance.
-*   **`scenes`**: Describe the actions and environments.
-
-### 3. One-Click Launch
-Open your terminal in the project folder and run:
-
-    python main.py
-
-Then just stare at the screen until the images appear. (ﾟ∀。)
+結合 **Gemma 4 E4B（無審核視覺導演／評審）** 與 **SD WebUI Forge / ComfyUI** 的本機 AI 繪圖工作坊。  
+只要用自然台灣繁體中文描述想法，系統會自動完成企劃拆解、出圖、看圖驗收、多輪迭代修正，並在畫壞時自動回溯保留歷史最高分版本。
 
 ---
 
-## 🧪 Experimental Feature: Remix Mode
+## ✨ 核心特色
 
-Want to turn "3D photos" into "2D Waifus"? or perform a style transfer?
-
-### How to use
-1.  Drop reference images (one or many) into the **`inputs/`** folder.
-2.  Run `python main.py`.
-3.  The script will auto-detect them and engage **Remix Mode**.
-
-### How it works
-*   Auto-interrogate tags from the source image.
-*   Auto-filter conflicting traits (e.g., source has blonde hair vs. your black hair setting).
-*   Lock composition and pose using ControlNet.
-*   High-denoise repainting using the Final model.
-
-> (｀・ω・´)ゞ **Attention**: This mode skips the `story.json` plotlines and focuses solely on processing images in `inputs`. To run the story mode, empty the `inputs` folder.
->
-> (｀・ω・´)a **Minor Detail**: Tuning this is a pain, so I kinda gave up on perfection. It lowers the weight of original tags to avoid contamination. It's great for style swapping, but full character replacement might still be tricky.
->
-> (｀・ω・´)b **Even More Minor Detail**: This entire program was generated by AI. Do not trust a single punctuation mark.
->
-> (｀・ω・´)σ **Least Important Detail**: Even this README is sponsored by AI. (X
-
----
-(｀・ω・´)ﾉ OMEDETOU!
+- **閉環自動驗收與版本保護**：Gemma Vision 依需求逐項檢查畫面與手部結構，未達標自動調整提示詞或 `img2img` 修補；若後續愈修愈歪，自動停止並回溯最佳版本。
+- **兩階段批次精描（Phase-Batched Refiner）**：先讓大型模型（如 SDXL／Illustrious）畫完單圖或全套連環故事並通過驗收，**全程僅切換 1 次模型**至指定精描模型批次轉畫風，兼顧構圖準度與切換效能。
+- **四大工作模式**：單圖自動驗收（預設目標 90 分）、2×2 選秀海選、自訂幕數（2～24 幕）連環故事分鏡與總覽拼圖、純聊天導演對話。
+- **多人站位與細節救援**：支援 `sd-forge-couple` 區域站位隔離、衝突標籤清理（如雙人／靈異手互動與 `solo` 衝突處理）、ADetailer 修臉修手、畫前選擇題釐清、以及動態專家團討論與評審。
+- **本機隱私與高效排程**：內建本機 `llama-server` 調度與記憶體檢查，支援和紙暖白／深夜炭墨主題、CPU 背景低優先模式、BOSS 偽裝終端與一鍵匯出 LoRA 訓練標籤組。
 
 ---
 
-## 🖥️ WebUI v2.1 Desktop Control Panel
+## 🚀 快速啟動
 
-Project Ero now includes a local FastAPI WebUI for controlling SD WebUI from a desktop browser without manually clicking through every batch.
+### 1. 前置環境
+- Windows＋Python 3.10+
+- 已安裝並啟動至少一個繪圖後端：
+  - **SD WebUI Forge**（`http://127.0.0.1:7860`，建議加上 `--api` 與 ADetailer / `sd-forge-couple`）
+  - 或 **ComfyUI**（`http://127.0.0.1:8188`）
+- 本機無審核 Gemma 4 模型置於 `data/models/` 與推論執行檔 `tools/llama/`（可直接由畫室頂部欄一鍵啟動／停止）。
 
-### Start the WebUI
+### 2. 啟動 Atelier 畫室
+雙擊執行專案根目錄的 [`start_webui.bat`](start_webui.bat)，或於終端機執行：
 
 ```powershell
-.\start_webui.ps1
+python -m uvicorn webui.app:app --host 127.0.0.1 --port 8000
 ```
 
-or:
+接著用瀏覽器開啟 `http://127.0.0.1:8000/` 即可開始作畫。
 
-```bat
-start_webui.bat
-```
+*(若需以舊版 CLI 腳本批次執行 `data/story.json`，可使用 `python main.py`。)*
 
-By default, the WebUI binds to `127.0.0.1:8000` so it only accepts local connections. If you intentionally want to expose it on your LAN, set `PROJECT_ERO_HOST` before starting it.
+---
 
-### WebUI features
+## 🧪 執行測試
 
-*   **Standard mode**: enqueue direct txt2img jobs with automatic hires-fix safety for large resolutions.
-*   **Draft → Refine mode**: generate quick drafts, then refine with ControlNet pose guidance and a final model.
-*   **Remix mode**: upload a base image, interrogate tags, filter conflicting traits, then repaint with the target character prompt.
-*   **Queue board**: view Pending, Running, and Completed jobs in a Trello-like board.
-*   **History recovery**: interrupted Pending/Running jobs are marked as failed after server restart instead of silently resuming stale work.
-*   **Prompt templates**: save and reload reusable prompt sets.
-*   **PNG metadata**: generated PNGs keep the WebUI infotext in the standard `parameters` field for later manual refinement.
-
-### Verification
-
-Run these checks before publishing or relying on a new setup:
+在不連線真實 GPU 引擎與大模型的情況下，執行完整單元測試與隨機化屬性／不變量測試：
 
 ```powershell
 python -m unittest discover -s tests -p "test_*.py" -v
-python -m py_compile main.py core/client.py core/utils.py core/settings.py webui/app.py webui/job_history.py
-node --check webui/static/js/main.js
-python tools/verify_webui_assets.py
 ```
-
-`verify_webui_assets.py` expects SD WebUI to be running at `http://127.0.0.1:7860` with the API enabled and the required checkpoint, ControlNet, and ADetailer models installed.
-
-### Model and license notes
-
-The maintained commercial baseline is Animagine XL 4.0 Opt with reviewed helper assets. The optional WAI Illustrious checkpoint is included as a local A/B testing path only until a paid-release license audit is complete. See [`MODEL_NOTES.md`](MODEL_NOTES.md) before using generated assets in paid releases.
