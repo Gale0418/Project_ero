@@ -168,6 +168,67 @@ class ActiveRun:
     current_round: int = 0
     max_rounds: int = 1
     engine_id: str = "sd_webui"
+    stage_started_at: float = field(default_factory=time.monotonic)
+    stage_durations: dict[str, float] = field(
+        default_factory=lambda: {
+            "planning": 0.0,
+            "generating": 0.0,
+            "critiquing": 0.0,
+            "refining": 0.0,
+            "deciding": 0.0,
+        }
+    )
+    llm_tokens: int = 0
+    llm_tok_s: float = 0.0
+    llm_burst_started_at: float = 0.0
+    model_swaps: int = 0
+    backtracks: int = 0
+    last_model: str = ""
+
+    def mark_stage(self, new_stage: str) -> None:
+        if not new_stage or new_stage == self.stage:
+            return
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.stage_started_at)
+        if self.stage in self.stage_durations:
+            self.stage_durations[self.stage] += elapsed
+        self.stage = new_stage
+        self.stage_started_at = now
+        if new_stage in {"planning", "critiquing", "chatting"}:
+            self.llm_burst_started_at = now
+
+    def record_tokens(self, tok_n: int) -> None:
+        now = time.monotonic()
+        if self.llm_burst_started_at <= 0.0 or tok_n <= 1:
+            self.llm_burst_started_at = now
+        self.llm_tokens = max(0, int(tok_n))
+        dt = max(0.15, now - self.llm_burst_started_at)
+        self.llm_tok_s = round(self.llm_tokens / dt, 1)
+
+    def record_model_use(self, model_name: str) -> None:
+        clean = (model_name or "").strip()
+        if not clean:
+            return
+        if self.last_model and not models_match(clean, self.last_model):
+            self.model_swaps += 1
+        self.last_model = clean
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        now = time.monotonic()
+        durations = {k: round(v, 1) for k, v in self.stage_durations.items()}
+        if self.stage in durations:
+            durations[self.stage] = round(
+                self.stage_durations[self.stage] + max(0.0, now - self.stage_started_at), 1
+            )
+        return {
+            "elapsed_sec": round(max(0.0, now - self.started_at), 1),
+            "stage": self.stage,
+            "stage_durations": durations,
+            "llm_tokens": self.llm_tokens,
+            "llm_tok_s": self.llm_tok_s,
+            "model_swaps": self.model_swaps,
+            "backtracks": self.backtracks,
+        }
 
 
 class EventBroker:
@@ -240,6 +301,7 @@ class AtelierOrchestrator:
                 "max_rounds": r.max_rounds,
                 "engine_id": r.engine_id,
                 "elapsed_sec": round(time.monotonic() - r.started_at, 1),
+                "telemetry": r.telemetry_snapshot(),
             }
 
     def start_run(self, req: RunRequest) -> str:
@@ -612,7 +674,12 @@ class AtelierOrchestrator:
                     self._active_run = None
 
     def _emit(self, active: ActiveRun, event_type: str, **data: Any) -> None:
-        self.broker.publish(active.session_id, event_type, {"run_id": active.run_id, **data})
+        if event_type == "stage_changed" and "stage" in data:
+            active.mark_stage(str(data["stage"]))
+        payload = {"run_id": active.run_id, **data}
+        if event_type in {"stage_changed", "critique_ready", "loop_finished"}:
+            payload["telemetry"] = active.telemetry_snapshot()
+        self.broker.publish(active.session_id, event_type, payload)
 
     def _build_gen_request(
         self,
@@ -1120,6 +1187,7 @@ class AtelierOrchestrator:
             self._emit(active, "stage_changed", stage="planning", label=plan_label)
 
             def _on_plan_tokens(tok_n: int) -> None:
+                active.record_tokens(tok_n)
                 prefix = "🏛 專家會議熱議中" if use_council else "① 導演思考中"
                 self._emit(active, "stage_changed", stage="planning", label=f"{prefix}（已輸出 {tok_n} tokens）…")
 
@@ -1322,6 +1390,7 @@ class AtelierOrchestrator:
                     label=crit_label,
                 )
                 def _on_critique_tokens(tok_n: int) -> None:
+                    active.record_tokens(tok_n)
                     self._emit(
                         active,
                         "stage_changed",
@@ -1355,6 +1424,7 @@ class AtelierOrchestrator:
                 else:
                     self.store.update_version_critique(sid, version_record["version_id"], critique, promote_to_best=False)
                     no_improve_streak += 1
+                    active.backtracks += 1
                     decision_note = f"分數 {score} 未超越最佳版（第 {best_ver['round_index']} 輪 {best_score}/100），觸發版本保護回溯"
 
                 self._emit(
@@ -1497,6 +1567,7 @@ class AtelierOrchestrator:
         prefix: str,
     ):
         def _cb(tok_n: int) -> None:
+            active.record_tokens(tok_n)
             self._emit(
                 active,
                 "stage_changed",
@@ -1785,6 +1856,7 @@ class AtelierOrchestrator:
                             sid, p_ver["version_id"], crit, promote_to_best=False
                         )
                         no_improve_streak += 1
+                        active.backtracks += 1
                         note = f"分數 {score} 未超越冠軍（{best_score}/100），保護回溯"
 
                     self._emit(
@@ -1880,6 +1952,7 @@ class AtelierOrchestrator:
         self._emit(active, "stage_changed", stage="planning", label=plan_label)
 
         def _on_sb_tokens(tok_n: int) -> None:
+            active.record_tokens(tok_n)
             prefix = "🏛 連環故事專家會議討論中" if use_council else "① 故事分鏡編劇中"
             self._emit(active, "stage_changed", stage="planning", label=f"{prefix}（已輸出 {tok_n} tokens）…")
 
@@ -2050,6 +2123,7 @@ class AtelierOrchestrator:
                         sid, ver["version_id"], critique, promote_to_best=False
                     )
                     no_improve_streak += 1
+                    active.backtracks += 1
                     note = f"分數 {score} 未超越本幕最佳（{scene_best_score}/100），回溯保留較佳版"
 
                 assert scene_best_ver is not None
@@ -2188,9 +2262,11 @@ class AtelierOrchestrator:
         poller = threading.Thread(target=poll_loop, daemon=True)
         poller.start()
         try:
+            active.record_model_use(gen_req.model)
             res = engine.generate(gen_req, cancel_event=active.cancel_event)
             if active.cancel_event.is_set():
                 raise InterruptedError("生成已取消")
+            active.record_model_use(res.model)
             return res
         finally:
             done_flag.set()

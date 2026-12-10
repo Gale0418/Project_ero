@@ -39,6 +39,10 @@ class ResourceSnapshot:
     vram_used_mb: int | None = None
     vram_total_mb: int | None = None
     gpu_util_pct: int | None = None
+    gpu_temp_c: int | None = None
+    gpu_power_w: float | None = None
+    gpu_power_limit_w: float | None = None
+    gpu_fan_pct: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,13 +53,32 @@ class ResourceSnapshot:
             "vram_used_mb": self.vram_used_mb,
             "vram_total_mb": self.vram_total_mb,
             "gpu_util_pct": self.gpu_util_pct,
+            "gpu_temp_c": self.gpu_temp_c,
+            "gpu_power_w": round(self.gpu_power_w, 1) if self.gpu_power_w is not None else None,
+            "gpu_power_limit_w": round(self.gpu_power_limit_w, 1) if self.gpu_power_limit_w is not None else None,
+            "gpu_fan_pct": self.gpu_fan_pct,
         }
 
 
-_gpu_cache: tuple[float, tuple[str | None, int | None, int | None, int | None]] = (
-    0.0,
-    (None, None, None, None),
-)
+def _parse_int_opt(val: str | None) -> int | None:
+    if not val or "n/a" in val.lower():
+        return None
+    try:
+        return int(float(val.strip()))
+    except (ValueError, TypeError):
+        return None
+
+
+def _parse_float_opt(val: str | None) -> float | None:
+    if not val or "n/a" in val.lower():
+        return None
+    try:
+        return float(val.strip())
+    except (ValueError, TypeError):
+        return None
+
+
+_gpu_cache: tuple[float, dict[str, Any]] = (0.0, {})
 _GPU_CACHE_TTL_SEC = 2.5
 
 
@@ -75,19 +98,28 @@ def read_system_ram() -> tuple[float, float, float]:
     return total_gb, avail_gb, used_pct
 
 
-def read_nvidia_gpu(force: bool = False) -> tuple[str | None, int | None, int | None, int | None]:
-    """Query nvidia-smi with short TTL cache; fails gracefully to None."""
+def read_nvidia_gpu(force: bool = False) -> dict[str, Any]:
+    """Query nvidia-smi for VRAM, utilization, temperature, power & fan with short TTL cache."""
     global _gpu_cache
     now = time.monotonic()
-    if not force and (now - _gpu_cache[0]) < _GPU_CACHE_TTL_SEC:
-        return _gpu_cache[1]
+    if not force and _gpu_cache[1] and (now - _gpu_cache[0]) < _GPU_CACHE_TTL_SEC:
+        return dict(_gpu_cache[1])
 
-    result: tuple[str | None, int | None, int | None, int | None] = (None, None, None, None)
+    result: dict[str, Any] = {
+        "gpu_name": None,
+        "vram_used_mb": None,
+        "vram_total_mb": None,
+        "gpu_util_pct": None,
+        "gpu_temp_c": None,
+        "gpu_power_w": None,
+        "gpu_power_limit_w": None,
+        "gpu_fan_pct": None,
+    }
     try:
         proc = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=name,memory.used,memory.total,utilization.gpu",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -101,30 +133,40 @@ def read_nvidia_gpu(force: bool = False) -> tuple[str | None, int | None, int | 
             line = proc.stdout.strip().splitlines()[0]
             parts = [p.strip() for p in line.split(",")]
             if len(parts) >= 4:
-                result = (
-                    parts[0],
-                    int(float(parts[1])),
-                    int(float(parts[2])),
-                    int(float(parts[3])),
-                )
+                result["gpu_name"] = parts[0] or None
+                result["vram_used_mb"] = _parse_int_opt(parts[1])
+                result["vram_total_mb"] = _parse_int_opt(parts[2])
+                result["gpu_util_pct"] = _parse_int_opt(parts[3])
+            if len(parts) >= 5:
+                result["gpu_temp_c"] = _parse_int_opt(parts[4])
+            if len(parts) >= 6:
+                result["gpu_power_w"] = _parse_float_opt(parts[5])
+            if len(parts) >= 7:
+                result["gpu_power_limit_w"] = _parse_float_opt(parts[6])
+            if len(parts) >= 8:
+                result["gpu_fan_pct"] = _parse_int_opt(parts[7])
     except Exception:
         pass
 
-    _gpu_cache = (now, result)
+    _gpu_cache = (now, dict(result))
     return result
 
 
 def get_resource_snapshot() -> ResourceSnapshot:
     total_gb, avail_gb, used_pct = read_system_ram()
-    gpu_name, vram_used, vram_total, gpu_util = read_nvidia_gpu()
+    gpu = read_nvidia_gpu()
     return ResourceSnapshot(
         ram_total_gb=total_gb,
         ram_avail_gb=avail_gb,
         ram_used_pct=used_pct,
-        gpu_name=gpu_name,
-        vram_used_mb=vram_used,
-        vram_total_mb=vram_total,
-        gpu_util_pct=gpu_util,
+        gpu_name=gpu.get("gpu_name"),
+        vram_used_mb=gpu.get("vram_used_mb"),
+        vram_total_mb=gpu.get("vram_total_mb"),
+        gpu_util_pct=gpu.get("gpu_util_pct"),
+        gpu_temp_c=gpu.get("gpu_temp_c"),
+        gpu_power_w=gpu.get("gpu_power_w"),
+        gpu_power_limit_w=gpu.get("gpu_power_limit_w"),
+        gpu_fan_pct=gpu.get("gpu_fan_pct"),
     )
 
 

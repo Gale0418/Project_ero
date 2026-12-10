@@ -168,8 +168,10 @@
               <span id="marquee-text">畫檯待機 · 支援自動驗收、2×2 選秀與連環分鏡</span>
             </div>
             <div class="marquee-meta">
+              <span id="marquee-elapsed" class="hud-clock" title="本次任務總耗時">⏱ 00:00</span>
               <span id="marquee-round">IDLE</span>
               <span id="marquee-pct">0%</span>
+              <button id="btn-toggle-hud" class="hud-toggle-btn" type="button" aria-expanded="true" title="展開或收合太空船駕駛艙遙測儀表板">🛰 駕駛艙 ▾</button>
             </div>
           </div>
           <div class="marquee-track">
@@ -181,6 +183,34 @@
             <span class="step-node" data-step="generating">② 算圖繪製</span>
             <span class="step-node" data-step="critiquing">③ 視覺驗收</span>
             <span class="step-node" data-step="deciding">④ 定稿決策</span>
+          </div>
+
+          <div id="cockpit-hud" class="cockpit-hud" aria-label="太空船駕駛艙遙測儀表">
+            <div class="hud-grid">
+              <div class="hud-card">
+                <div class="hud-card-hdr"><span>⏱ 任務計時 / 流速</span><span id="hud-total-time" class="hud-val-accent">00:00</span></div>
+                <div id="hud-stage-breakdown" class="hud-sub">企劃 0s · 算圖 0s · 驗收 0s · 精描 0s</div>
+                <div id="hud-speed-eta" class="hud-mono">--t/s · --it/s · --s</div>
+              </div>
+              <div class="hud-card">
+                <div class="hud-card-hdr"><span>🌡 GPU 戰情</span><span id="hud-gpu-util" class="hud-val-accent">--%</span></div>
+                <div class="hud-kv-row">
+                  <span id="hud-gpu-temp" class="hud-metric">🔥 --°C</span>
+                  <span id="hud-gpu-power" class="hud-metric">⚡ --W</span>
+                  <span id="hud-gpu-fan" class="hud-metric">🌀 --%</span>
+                </div>
+                <div id="hud-gpu-name" class="hud-sub">等待 GPU 遙測…</div>
+              </div>
+              <div class="hud-card hud-scope-card">
+                <div class="hud-card-hdr"><span>📊 60s 波形</span><span class="hud-legend"><i class="leg-vram"></i>VRAM <i class="leg-temp"></i>°C</span></div>
+                <canvas id="hud-scope-canvas" width="190" height="40"></canvas>
+              </div>
+              <div class="hud-card">
+                <div class="hud-card-hdr"><span>📈 分數</span><span id="hud-session-stats" class="hud-sub-stat">0版</span></div>
+                <svg id="hud-score-svg" class="hud-score-svg" viewBox="0 0 180 38" preserveAspectRatio="none" aria-label="驗收分數進化折線圖"></svg>
+              </div>
+            </div>
+            <div id="hud-led-bar" class="hud-led-bar" aria-label="引擎與插件模組燈號"></div>
           </div>
         </div>
 

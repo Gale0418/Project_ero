@@ -20,7 +20,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from webui.agent_loop import AtelierOrchestrator, EventBroker, RunRequest
+from webui.agent_loop import ActiveRun, AtelierOrchestrator, EventBroker, RunRequest
 from webui.app import create_app
 from webui.engines.base import EngineStatus, GenerationRequest, GenerationResult, ImageEngine
 from webui.engines.comfyui import ComfyUIEngine
@@ -642,6 +642,48 @@ class PropertyInvariantsTests(unittest.TestCase):
         st = svc.status()
         self.assertFalse(st["loading"])
         self.assertFalse(svc._loading)
+
+    def test_cockpit_gpu_and_active_run_telemetry(self) -> None:
+        from webui import system_monitor as sm
+
+        class _Proc:
+            returncode = 0
+            stdout = "NVIDIA GeForce RTX 3060, 4096, 12288, 65, 68, 142.4, 170.0, 52\n"
+
+        sm._gpu_cache = (0.0, {})
+        with patch("webui.system_monitor.subprocess.run", return_value=_Proc()):
+            gpu = sm.read_nvidia_gpu(force=True)
+        self.assertEqual(gpu["gpu_temp_c"], 68)
+        self.assertEqual(gpu["gpu_power_w"], 142.4)
+        self.assertEqual(gpu["gpu_fan_pct"], 52)
+        snap = sm.ResourceSnapshot(
+            ram_total_gb=32.0,
+            ram_avail_gb=20.0,
+            ram_used_pct=37.5,
+            gpu_name="RTX 3060",
+            vram_used_mb=4096,
+            vram_total_mb=12288,
+            gpu_util_pct=65,
+            gpu_temp_c=68,
+            gpu_power_w=142.4,
+            gpu_power_limit_w=170.0,
+            gpu_fan_pct=52,
+        ).to_dict()
+        self.assertEqual(snap["gpu_temp_c"], 68)
+        self.assertEqual(snap["gpu_fan_pct"], 52)
+
+        ar = ActiveRun(run_id="run_t", session_id="sess_t")
+        ar.mark_stage("planning")
+        ar.record_tokens(40)
+        ar.record_model_use("waiIllustriousSDXL_v170.safetensors")
+        ar.record_model_use("waiIllustriousSDXL_v170.safetensors")
+        ar.record_model_use("milkyWonderland_v30.safetensors")
+        ar.mark_stage("generating")
+        tel = ar.telemetry_snapshot()
+        self.assertEqual(tel["model_swaps"], 1)
+        self.assertEqual(tel["llm_tokens"], 40)
+        self.assertGreater(tel["llm_tok_s"], 0.0)
+        self.assertIn("planning", tel["stage_durations"])
 
 
 if __name__ == "__main__":

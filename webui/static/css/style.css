@@ -102,7 +102,7 @@ html, body {
   overflow: hidden;
 }
 
-.brand-cluster > div {
+.brand-cluster > div:not(.brand-seal) {
   min-width: 180px;
   flex: 1 1 auto;
 }
@@ -823,6 +823,183 @@ html, body {
   color: var(--pine);
   background: var(--pine-soft);
   border-color: var(--pine);
+}
+
+/* 🛰 太空船駕駛艙 HUD */
+.hud-clock {
+  color: var(--seal);
+  font-weight: 800;
+}
+
+.hud-toggle-btn {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hud-toggle-btn:hover {
+  border-color: var(--seal);
+  color: var(--seal);
+}
+
+.cockpit-hud {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.cockpit-hud.hidden {
+  display: none;
+}
+
+.hud-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hud-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  padding: 4px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hud-card-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.hud-val-accent {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--pine);
+}
+
+.hud-sub, .hud-sub-stat {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-mono {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hud-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.hud-metric.warn {
+  color: var(--danger);
+}
+
+.hud-scope-card canvas {
+  width: 100%;
+  height: 36px;
+  display: block;
+  border-radius: 4px;
+  background: var(--bg-input);
+}
+
+.hud-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  color: var(--text-muted);
+}
+
+.leg-vram, .leg-temp {
+  display: inline-block;
+  width: 7px;
+  height: 3px;
+  border-radius: 2px;
+}
+
+.leg-vram {
+  background: var(--pine);
+}
+
+.leg-temp {
+  background: var(--seal);
+}
+
+.hud-score-svg {
+  width: 100%;
+  height: 36px;
+  display: block;
+  background: var(--bg-input);
+  border-radius: 4px;
+}
+
+.hud-led-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.hud-led {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.hud-led.on {
+  color: var(--pine);
+  border-color: var(--pine);
+  background: var(--pine-soft);
+}
+
+.hud-led.armed {
+  color: var(--seal);
+  border-color: var(--seal);
+  background: var(--seal-soft);
+}
+
+.hud-led.warn {
+  color: var(--danger);
+  border-color: var(--danger);
+  background: rgba(185, 28, 28, 0.12);
 }
 
 .canvas-stage {

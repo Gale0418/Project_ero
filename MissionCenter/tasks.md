@@ -9,3 +9,4 @@
 - [x] `ERO-07`: 建立 `tests/test_invariants_and_properties.py` 隨機化屬性與不變量測試（總計 66 項測試全綠）
 - [x] `ERO-08`: 通過多專家對抗複驗（0 P0 / 0 P1）與 CodeRabbit CLI 全檔掃描（0 findings）
 - [x] `ERO-09`: 精簡重寫 `README.md`、更新 `MissionCenter/` 並整理推送至 GitHub `main`
+- [x] `ERO-10`: 新增太空船駕駛艙遙測儀表板（`🛰 駕駛艙 HUD`：階段耗時、`nvidia-smi` GPU 戰情、60s 波形示波器、分數曲線與模組 LED 燈排）並通過 67 項測試與實機 QA（0 P0 / 0 P1）

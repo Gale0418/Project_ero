@@ -29,6 +29,13 @@ const state = {
   lastProgressPct: 0,
   lastStageLabel: "",
   activeMaxRounds: 1,
+  hudOpen: true,
+  scopeHistory: [],
+  lastTelemetry: null,
+  elapsedTimer: null,
+  runClientStartMs: 0,
+  lastItS: 0,
+  lastEtaSec: 0,
 };
 
 const el = (id) => document.getElementById(id);
@@ -69,9 +76,234 @@ function updateResourceMeters(res) {
     state.lastVramFreeMb = Math.max(512, res.vram_total_mb - (res.vram_used_mb || 0));
     el("vram-bar").style.width = `${Math.min(100, vPct)}%`;
     el("vram-text").textContent = `${res.vram_used_mb}/${res.vram_total_mb}M`;
+
+    state.scopeHistory.push({
+      vramPct: Math.min(100, vPct),
+      tempC: res.gpu_temp_c ?? 0,
+      util: res.gpu_util_pct ?? 0,
+    });
+    if (state.scopeHistory.length > 60) state.scopeHistory.shift();
   } else {
     el("vram-bar").style.width = "0%";
     el("vram-text").textContent = "未偵測";
+  }
+
+  updateGpuHudCard(res);
+  drawOscilloscope();
+  renderHudLeds();
+}
+
+function fmtClockSec(secVal) {
+  const s = Math.max(0, Math.floor(Number(secVal) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function updateGpuHudCard(res) {
+  const utilEl = el("hud-gpu-util");
+  const tempEl = el("hud-gpu-temp");
+  const pwrEl = el("hud-gpu-power");
+  const fanEl = el("hud-gpu-fan");
+  const nameEl = el("hud-gpu-name");
+  if (!utilEl) return;
+
+  utilEl.textContent = res.gpu_util_pct != null ? `${res.gpu_util_pct}%` : "--%";
+  if (res.gpu_temp_c != null) {
+    tempEl.textContent = `🔥 ${res.gpu_temp_c}°C`;
+    tempEl.classList.toggle("warn", res.gpu_temp_c >= 80);
+  } else {
+    tempEl.textContent = "🔥 --°C";
+    tempEl.classList.remove("warn");
+  }
+  if (res.gpu_power_w != null) {
+    const lim = res.gpu_power_limit_w ? `/${Math.round(res.gpu_power_limit_w)}` : "";
+    pwrEl.textContent = `⚡ ${Math.round(res.gpu_power_w)}${lim}W`;
+  } else {
+    pwrEl.textContent = "⚡ --W";
+  }
+  fanEl.textContent = res.gpu_fan_pct != null ? `🌀 ${res.gpu_fan_pct}%` : "🌀 --%";
+  if (nameEl) {
+    nameEl.textContent = res.gpu_name ? res.gpu_name.replace("NVIDIA GeForce ", "") : "等待 GPU 遙測…";
+  }
+}
+
+function drawOscilloscope() {
+  const canvas = el("hud-scope-canvas");
+  if (!canvas || !state.hudOpen || document.hidden) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+
+  const isSumi = document.documentElement.getAttribute("data-theme") === "sumi";
+  ctx.strokeStyle = isSumi ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.07)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, h * 0.5);
+  ctx.lineTo(w, h * 0.5);
+  ctx.stroke();
+
+  const pts = state.scopeHistory;
+  if (pts.length < 2) return;
+
+  const plotLine = (getVal, color) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    const step = w / 59;
+    const offset = Math.max(0, 60 - pts.length);
+    for (let i = 0; i < pts.length; i += 1) {
+      const x = (offset + i) * step;
+      const pct = Math.max(0, Math.min(100, Number(getVal(pts[i])) || 0));
+      const y = h - 3 - (pct / 100) * (h - 6);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  };
+
+  plotLine((p) => p.vramPct, isSumi ? "#52b788" : "#2d6a4f");
+  plotLine((p) => p.tempC, isSumi ? "#e07a5f" : "#b8402e");
+}
+
+function renderScoreSparkline(versions) {
+  const svg = el("hud-score-svg");
+  const statEl = el("hud-session-stats");
+  if (!svg || !statEl) return;
+
+  const list = Array.isArray(versions) ? versions : [];
+  const scored = list.filter((v) => typeof v.score === "number");
+  const passedCount = scored.filter((v) => v.passed).length;
+  const btCount = state.lastTelemetry?.backtracks ?? 0;
+  statEl.textContent = `${list.length}版 · 過${passedCount} · 退${btCount}`;
+
+  svg.replaceChildren();
+  const ns = "http://www.w3.org/2000/svg";
+  const w = 180;
+  const h = 38;
+
+  // Target threshold dashed line (90/100)
+  const targetRatio = (90 - 40) / 60;
+  const targetY = h - 4 - targetRatio * (h - 8);
+  const guide = document.createElementNS(ns, "line");
+  guide.setAttribute("x1", "0");
+  guide.setAttribute("x2", String(w));
+  guide.setAttribute("y1", targetY.toFixed(1));
+  guide.setAttribute("y2", targetY.toFixed(1));
+  guide.setAttribute("stroke", "rgba(184, 64, 46, 0.35)");
+  guide.setAttribute("stroke-dasharray", "3 3");
+  guide.setAttribute("stroke-width", "1");
+  svg.appendChild(guide);
+
+  if (!scored.length) return;
+
+  const pts = scored.slice(-24).map((v, idx, arr) => {
+    const x = arr.length === 1 ? w * 0.5 : 6 + (idx / (arr.length - 1)) * (w - 12);
+    const norm = Math.max(0, Math.min(1, (v.score - 40) / 60));
+    const y = h - 4 - norm * (h - 8);
+    return { x, y, v };
+  });
+
+  if (pts.length >= 2) {
+    const poly = document.createElementNS(ns, "polyline");
+    poly.setAttribute("fill", "none");
+    poly.setAttribute("stroke", "#2d6a4f");
+    poly.setAttribute("stroke-width", "1.6");
+    poly.setAttribute("points", pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" "));
+    svg.appendChild(poly);
+  }
+
+  for (const p of pts) {
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", p.x.toFixed(1));
+    dot.setAttribute("cy", p.y.toFixed(1));
+    dot.setAttribute("r", p.v.is_best ? "3.2" : "2.1");
+    dot.setAttribute("fill", p.v.is_best ? "#d97706" : p.v.passed ? "#2d6a4f" : "#b8402e");
+    svg.appendChild(dot);
+  }
+}
+
+function renderHudTelemetry(tel) {
+  if (tel) state.lastTelemetry = tel;
+  const t = state.lastTelemetry;
+  const elapsedSec = t?.elapsed_sec ?? (state.activeRunId && state.runClientStartMs ? (Date.now() - state.runClientStartMs) / 1000 : 0);
+  const clk = fmtClockSec(elapsedSec);
+  const topClk = el("marquee-elapsed");
+  const hudTot = el("hud-total-time");
+  if (topClk) topClk.textContent = `⏱ ${clk}`;
+  if (hudTot) hudTot.textContent = clk;
+
+  const dur = t?.stage_durations || {};
+  const brkEl = el("hud-stage-breakdown");
+  if (brkEl) {
+    brkEl.textContent = `企 ${Math.round(dur.planning || 0)}s · 畫 ${Math.round(dur.generating || 0)}s · 驗 ${Math.round(dur.critiquing || 0)}s · 精 ${Math.round(dur.refining || 0)}s`;
+  }
+  const spdEl = el("hud-speed-eta");
+  if (spdEl) {
+    const tokStr = t?.llm_tok_s ? `${t.llm_tok_s}t/s` : "--t/s";
+    const itStr = state.lastItS > 0 ? `${state.lastItS.toFixed(1)}it/s` : "--it/s";
+    const etaStr = state.activeRunId && state.lastEtaSec > 0 ? `${Math.round(state.lastEtaSec)}s` : "--s";
+    spdEl.textContent = `${tokStr} · ${itStr} · ${etaStr}`;
+  }
+  renderScoreSparkline(state.currentSession?.versions || []);
+  renderHudLeds();
+}
+
+function renderHudLeds() {
+  const bar = el("hud-led-bar");
+  if (!bar) return;
+  const model = el("setting-model")?.value || "";
+  const isXl = /xl|pony|illustrious|animagine|noobai|oneobsession|kuroneko|anima_pencil|\bwai\b/i.test(model);
+  const archLabel = !model ? "MODEL:--" : isXl ? "SDXL" : "SD1.5";
+  const vaeVal = el("setting-vae")?.value || "auto";
+  const clipVal = el("setting-clip-skip")?.value || "0";
+  const adOn = Boolean(el("setting-adetailer")?.checked);
+  const coupleOn = Boolean(el("setting-ai-auto-tune")?.checked);
+  const refVal = el("setting-refiner-model")?.value || "";
+  const visOn = Boolean(state.llm?.vision_enabled);
+  const swaps = state.lastTelemetry?.model_swaps ?? 0;
+
+  const chips = [
+    { text: archLabel, cls: model ? "on" : "off" },
+    { text: `VAE:${vaeVal === "auto" ? "AUTO" : vaeVal === "none" ? "NONE" : "SET"}`, cls: vaeVal !== "none" ? "on" : "off" },
+    { text: `CLIP:${clipVal === "0" ? "AUTO" : clipVal}`, cls: "on" },
+    { text: `AD:${adOn ? "ON" : "OFF"}`, cls: adOn ? "on" : "off" },
+    { text: `COUPLE:${coupleOn ? "ARMED" : "OFF"}`, cls: coupleOn ? "armed" : "off" },
+    { text: `REF:${refVal ? "ARMED" : "OFF"}`, cls: refVal ? "armed" : "off" },
+    { text: `VIS:${visOn ? "ON" : "OFF"}`, cls: visOn ? "on" : "off" },
+    { text: `SWAPS:${swaps}`, cls: swaps > 0 ? "armed" : "off" },
+    { text: state.lowPriority ? "CPU:ECO" : "CPU:MAX", cls: state.lowPriority ? "armed" : "on" },
+  ];
+
+  bar.replaceChildren();
+  for (const c of chips) {
+    const sp = document.createElement("span");
+    sp.className = `hud-led ${c.cls}`;
+    sp.textContent = c.text;
+    bar.appendChild(sp);
+  }
+}
+
+function toggleHudPanel(forceState = null) {
+  const hud = el("cockpit-hud");
+  const btn = el("btn-toggle-hud");
+  if (!hud || !btn) return;
+  const open = forceState !== null ? Boolean(forceState) : hud.classList.contains("hidden");
+  state.hudOpen = open;
+  hud.classList.toggle("hidden", !open);
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+  btn.textContent = open ? "🛰 駕駛艙 ▾" : "🛰 駕駛艙 ▸";
+  try {
+    localStorage.setItem("atelier_hud_open", open ? "1" : "0");
+  } catch {
+    // ignore storage quota errors
+  }
+  if (open) {
+    drawOscilloscope();
+    renderHudTelemetry();
   }
 }
 
@@ -478,6 +710,9 @@ async function refreshStatus() {
     }
     if (data.active_run) {
       state.activeRunId = data.active_run.run_id;
+      if (data.active_run.telemetry) {
+        renderHudTelemetry(data.active_run.telemetry);
+      }
       setRunningState(
         true,
         data.active_run.stage,
@@ -507,10 +742,32 @@ function setRunningState(running, stage = "idle", round = 0, maxRounds = 0, pct 
     state.activeMaxRounds = maxRounds || state.activeMaxRounds || 1;
     state.lastProgressPct = Math.max(0, Math.min(100, Number(pct) || state.lastProgressPct || 0));
     if (label) state.lastStageLabel = label;
+    if (!state.runClientStartMs) {
+      state.runClientStartMs = Date.now();
+    }
+    if (!state.elapsedTimer) {
+      state.elapsedTimer = setInterval(() => {
+        if (!document.hidden && state.activeRunId) {
+          if (state.lastTelemetry) {
+            state.lastTelemetry.elapsed_sec = Math.max(
+              state.lastTelemetry.elapsed_sec || 0,
+              (Date.now() - state.runClientStartMs) / 1000,
+            );
+          }
+          renderHudTelemetry();
+        }
+      }, 1000);
+    }
   } else {
     state.lastProgressPct = 0;
     state.lastStageLabel = "";
     state.activeMaxRounds = 1;
+    state.runClientStartMs = 0;
+    state.lastEtaSec = 0;
+    if (state.elapsedTimer) {
+      clearInterval(state.elapsedTimer);
+      state.elapsedTimer = null;
+    }
   }
 
   if (label) {
@@ -569,6 +826,7 @@ async function openSession(sessionId) {
   state.selectedVersionId = defaultVerId;
   renderFilmstrip(versions, defaultVerId);
   renderStage(defaultVerId);
+  renderHudTelemetry();
   connectEvents(sessionId);
 }
 
@@ -584,17 +842,25 @@ function connectEvents(sessionId) {
     const d = JSON.parse(e.data);
     state.activeRunId = d.run_id;
     state.runStartMs = Date.now();
+    state.runClientStartMs = Date.now();
+    state.lastItS = 0;
+    state.lastEtaSec = 0;
+    state.lastTelemetry = null;
     const freeMb = state.lastVramFreeMb;
     pushBossLog(`[Unload] Trying to free 1024.00 MB for cuda:0 with 1 models keep loaded ... Current free memory is ${freeMb.toFixed(2)} MB ... Done.`);
     pushBossLog(`[Unload] Trying to free 1264.64 MB for cuda:0 with 1 models keep loaded ... Current free memory is ${Math.max(256, freeMb - 0.85).toFixed(2)} MB ... Done.`);
     setBossLiveBar(formatTqdmBar(0, 0, 8, 0, 0));
     setRunningState(true, "planning", 0, d.max_rounds || 1, 8, "(｀・ω・´)ゞ 導演開始分析需求…");
     setKaomoji("(｀・ω・´)φ 正在拆解指令與規劃構圖…");
+    renderHudTelemetry();
   });
 
   es.addEventListener("stage_changed", (e) => {
     const d = JSON.parse(e.data);
-    const pctMap = { chatting: 45, planning: 15, generating: 35, critiquing: 80, deciding: 92 };
+    const pctMap = { chatting: 45, planning: 15, generating: 35, critiquing: 80, refining: 90, deciding: 92 };
+    if (d.telemetry) {
+      renderHudTelemetry(d.telemetry);
+    }
     const freeMb = state.lastVramFreeMb;
     const elapsed = state.runStartMs ? (Date.now() - state.runStartMs) / 1000 : 1.0;
     if (d.stage === "planning") {
@@ -621,6 +887,12 @@ function connectEvents(sessionId) {
     const total = d.total_steps || 20;
     const cur = d.step || Math.max(0, Math.round((pct / 100) * total));
     const elapsed = state.runStartMs ? (Date.now() - state.runStartMs) / 1000 : 1.0;
+    if (d.eta_relative > 0 && total > cur) {
+      state.lastEtaSec = Number(d.eta_relative);
+      state.lastItS = (total - cur) / state.lastEtaSec;
+    } else if (d.eta_relative >= 0) {
+      state.lastEtaSec = Number(d.eta_relative) || 0;
+    }
     setBossLiveBar(formatTqdmBar(pct, cur, total, elapsed, d.eta_relative || 0));
     const jobStr = d.job_count > 1 ? ` · 任務 ${Math.min(d.job_no + 1, d.job_count)}/${d.job_count}` : "";
     const stepStr = d.total_steps ? ` · Step ${d.step}/${d.total_steps}` : "";
@@ -632,6 +904,7 @@ function connectEvents(sessionId) {
       pct,
       `② 繪圖引擎運算中${jobStr}${stepStr}`
     );
+    renderHudTelemetry();
   });
 
   es.addEventListener("plan_ready", (e) => {
@@ -707,6 +980,7 @@ function connectEvents(sessionId) {
     }
     renderFilmstrip(state.currentSession.versions, state.selectedVersionId);
     renderStage(state.selectedVersionId);
+    renderHudTelemetry(d.telemetry);
   });
 
   es.addEventListener("best_changed", (e) => {
@@ -718,6 +992,7 @@ function connectEvents(sessionId) {
     });
     renderFilmstrip(state.currentSession.versions, state.selectedVersionId);
     renderStage(state.selectedVersionId);
+    renderHudTelemetry(d.telemetry);
   });
 
   es.addEventListener("character_updated", (e) => {
@@ -731,6 +1006,9 @@ function connectEvents(sessionId) {
   es.addEventListener("loop_finished", (e) => {
     const d = JSON.parse(e.data);
     state.activeRunId = null;
+    if (d.telemetry) {
+      renderHudTelemetry(d.telemetry);
+    }
     pushBossLog(
       `[Unload] Pipeline idle on cuda:0 | status=${d.status || "done"} best_score=${d.best_score ?? "-"} | Done.`,
       "info",
@@ -1506,6 +1784,20 @@ function bindEvents() {
   el("btn-theme-toggle").addEventListener("click", () => {
     const cur = document.documentElement.dataset.theme || "paper";
     applyTheme(cur === "paper" ? "sumi" : "paper");
+    drawOscilloscope();
+  });
+
+  el("btn-toggle-hud")?.addEventListener("click", () => toggleHudPanel());
+
+  [
+    "setting-model",
+    "setting-vae",
+    "setting-clip-skip",
+    "setting-refiner-model",
+    "setting-adetailer",
+    "setting-ai-auto-tune",
+  ].forEach((sid) => {
+    el(sid)?.addEventListener("change", renderHudLeds);
   });
 
   el("btn-boss-key").addEventListener("click", () => toggleBossMode(true));
@@ -1968,9 +2260,16 @@ async function init() {
   } catch {
     applyTheme("paper");
   }
+  try {
+    const savedHud = localStorage.getItem("atelier_hud_open");
+    toggleHudPanel(savedHud !== "0");
+  } catch {
+    toggleHudPanel(true);
+  }
   bindEvents();
   await refreshStatus();
   await loadSessions();
+  renderHudTelemetry();
   setInterval(() => {
     if (!document.hidden) refreshStatus();
   }, 4000);
