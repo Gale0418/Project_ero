@@ -10,3 +10,4 @@
 - [x] `ERO-08`: 通過多專家對抗複驗（0 P0 / 0 P1）與 CodeRabbit CLI 全檔掃描（0 findings）
 - [x] `ERO-09`: 精簡重寫 `README.md`、更新 `MissionCenter/` 並整理推送至 GitHub `main`
 - [x] `ERO-10`: 新增太空船駕駛艙遙測儀表板（`🛰 駕駛艙 HUD`：階段耗時、`nvidia-smi` GPU 戰情、60s 波形示波器、分數曲線與模組 LED 燈排）並通過 67 項測試與實機 QA（0 P0 / 0 P1）
+- [x] `ERO-11`: 版畫工作室美學精修（單列霧面玻璃浮動 Dock + `⋯ 更多` 選單、三欄黃金比例、單列駕駛艙卡片與 LED 燈排、四角校色標記、Lightbox 鍵盤切換、雙主題訂製細緻捲軸、SVG 朱印 Favicon 與未過審防誤標規則）並通過 141 項測試與雙主題實機 QA（0 P0 / 0 P1 / 0 P2）

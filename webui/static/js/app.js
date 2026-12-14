@@ -110,19 +110,19 @@ function updateGpuHudCard(res) {
 
   utilEl.textContent = res.gpu_util_pct != null ? `${res.gpu_util_pct}%` : "--%";
   if (res.gpu_temp_c != null) {
-    tempEl.textContent = `🔥 ${res.gpu_temp_c}°C`;
+    tempEl.textContent = `🔥${res.gpu_temp_c}°C`;
     tempEl.classList.toggle("warn", res.gpu_temp_c >= 80);
   } else {
-    tempEl.textContent = "🔥 --°C";
+    tempEl.textContent = "🔥--°C";
     tempEl.classList.remove("warn");
   }
   if (res.gpu_power_w != null) {
     const lim = res.gpu_power_limit_w ? `/${Math.round(res.gpu_power_limit_w)}` : "";
-    pwrEl.textContent = `⚡ ${Math.round(res.gpu_power_w)}${lim}W`;
+    pwrEl.textContent = `⚡${Math.round(res.gpu_power_w)}${lim}W`;
   } else {
-    pwrEl.textContent = "⚡ --W";
+    pwrEl.textContent = "⚡--W";
   }
-  fanEl.textContent = res.gpu_fan_pct != null ? `🌀 ${res.gpu_fan_pct}%` : "🌀 --%";
+  fanEl.textContent = res.gpu_fan_pct != null ? `🌀${res.gpu_fan_pct}%` : "🌀--%";
   if (nameEl) {
     nameEl.textContent = res.gpu_name ? res.gpu_name.replace("NVIDIA GeForce ", "") : "等待 GPU 遙測…";
   }
@@ -139,34 +139,88 @@ function drawOscilloscope() {
   ctx.clearRect(0, 0, w, h);
 
   const isSumi = document.documentElement.getAttribute("data-theme") === "sumi";
-  ctx.strokeStyle = isSumi ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.07)";
+  ctx.strokeStyle = isSumi ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.06)";
   ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(0, h * 0.5);
-  ctx.lineTo(w, h * 0.5);
-  ctx.stroke();
+  for (const frac of [0.25, 0.5, 0.75]) {
+    ctx.beginPath();
+    ctx.moveTo(0, h * frac);
+    ctx.lineTo(w, h * frac);
+    ctx.stroke();
+  }
 
   const pts = state.scopeHistory;
   if (pts.length < 2) return;
 
-  const plotLine = (getVal, color) => {
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
+  const plotLine = (getVal, color, fillColor = null) => {
     const step = w / 59;
     const offset = Math.max(0, 60 - pts.length);
+    const coords = [];
     for (let i = 0; i < pts.length; i += 1) {
       const x = (offset + i) * step;
       const pct = Math.max(0, Math.min(100, Number(getVal(pts[i])) || 0));
       const y = h - 3 - (pct / 100) * (h - 6);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      coords.push({ x, y });
     }
+    if (fillColor && coords.length >= 2) {
+      const grad = ctx.createLinearGradient(0, 0, 0, h);
+      grad.addColorStop(0, fillColor);
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(coords[0].x, h);
+      for (const c of coords) ctx.lineTo(c.x, c.y);
+      ctx.lineTo(coords[coords.length - 1].x, h);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    coords.forEach((c, idx) => {
+      if (idx === 0) ctx.moveTo(c.x, c.y);
+      else ctx.lineTo(c.x, c.y);
+    });
     ctx.stroke();
   };
 
-  plotLine((p) => p.vramPct, isSumi ? "#52b788" : "#2d6a4f");
-  plotLine((p) => p.tempC, isSumi ? "#e07a5f" : "#b8402e");
+  plotLine(
+    (p) => p.vramPct,
+    isSumi ? "#5ab08e" : "#2a6f55",
+    isSumi ? "rgba(90,176,142,0.22)" : "rgba(42,111,85,0.18)",
+  );
+  plotLine((p) => p.tempC, isSumi ? "#e26d52" : "#c64b32");
+}
+
+function hasUnverifiedStructure(critique) {
+  if (!critique || typeof critique !== "object") return false;
+  if (critique.structure_unverified || String(critique.anatomy_status || "").toLowerCase() === "uncertain") {
+    return true;
+  }
+  const reqs = Array.isArray(critique.required_results) ? critique.required_results : [];
+  return reqs.some(
+    (r) => r && r.id === "pose_structure" && String(r.status || "").toLowerCase() === "uncertain",
+  );
+}
+
+function isReviewFailed(version) {
+  if (!version || typeof version !== "object") return false;
+  const c = version.critique;
+  if (c && typeof c === "object") {
+    if (c.passed === false) return true;
+    if (String(c.anatomy_status || "").toLowerCase() === "mismatch") return true;
+    if (hasUnverifiedStructure(c)) return true;
+  }
+  if (version.passed === false) return true;
+  return false;
+}
+
+function isVersionBest(version) {
+  return Boolean(version?.is_best) && !isReviewFailed(version);
+}
+
+function getReviewStatusLabel(version) {
+  if (!version || !isReviewFailed(version)) return null;
+  return hasUnverifiedStructure(version.critique) ? "待修 · 結構未核實" : "待修";
 }
 
 function renderScoreSparkline(versions) {
@@ -178,7 +232,7 @@ function renderScoreSparkline(versions) {
   const scored = list.filter((v) => typeof v.score === "number");
   const passedCount = scored.filter((v) => v.passed).length;
   const btCount = state.lastTelemetry?.backtracks ?? 0;
-  statEl.textContent = `${list.length}版 · 過${passedCount} · 退${btCount}`;
+  statEl.textContent = `${list.length}版·過${passedCount}·退${btCount}`;
 
   svg.replaceChildren();
   const ns = "http://www.w3.org/2000/svg";
@@ -220,8 +274,8 @@ function renderScoreSparkline(versions) {
     const dot = document.createElementNS(ns, "circle");
     dot.setAttribute("cx", p.x.toFixed(1));
     dot.setAttribute("cy", p.y.toFixed(1));
-    dot.setAttribute("r", p.v.is_best ? "3.2" : "2.1");
-    dot.setAttribute("fill", p.v.is_best ? "#d97706" : p.v.passed ? "#2d6a4f" : "#b8402e");
+    dot.setAttribute("r", isVersionBest(p.v) ? "3.2" : "2.1");
+    dot.setAttribute("fill", isVersionBest(p.v) ? "#d97706" : p.v.passed && !isReviewFailed(p.v) ? "#2d6a4f" : "#b8402e");
     svg.appendChild(dot);
   }
 }
@@ -239,7 +293,7 @@ function renderHudTelemetry(tel) {
   const dur = t?.stage_durations || {};
   const brkEl = el("hud-stage-breakdown");
   if (brkEl) {
-    brkEl.textContent = `企 ${Math.round(dur.planning || 0)}s · 畫 ${Math.round(dur.generating || 0)}s · 驗 ${Math.round(dur.critiquing || 0)}s · 精 ${Math.round(dur.refining || 0)}s`;
+    brkEl.textContent = `企${Math.round(dur.planning || 0)}s·畫${Math.round(dur.generating || 0)}s·驗${Math.round(dur.critiquing || 0)}s·精${Math.round(dur.refining || 0)}s`;
   }
   const spdEl = el("hud-speed-eta");
   if (spdEl) {
@@ -1021,13 +1075,26 @@ function connectEvents(sessionId) {
       return;
     }
     state.pendingClarify = null;
-    setRunningState(false, "idle", 0, 0, 0, "完成！可點擊下方底片切換版本或繼續下達微調指令");
+    const targetVerId = d.best_version_id || state.selectedVersionId;
+    const versions = state.currentSession?.versions || [];
+    const targetVer = versions.find((v) => v.version_id === targetVerId) || versions[versions.length - 1] || null;
+    const reviewStatus = getReviewStatusLabel(targetVer);
+    const doneLabel = reviewStatus
+      ? `出圖已停止 · ${reviewStatus}`
+      : "完成！可點擊下方底片切換版本或繼續下達微調指令";
+    setRunningState(false, "idle", 0, 0, 0, doneLabel);
     if (d.best_version_id) {
       state.selectedVersionId = d.best_version_id;
-      renderFilmstrip(state.currentSession?.versions || [], d.best_version_id);
+      renderFilmstrip(versions, d.best_version_id);
       renderStage(d.best_version_id);
     }
-    setKaomoji(d.status === "error" ? "(＝_＝;) 剛剛好像出了點狀況，檢查一下訊息吧" : "ヾ(•ω•`)o 收工！主人看看這張合不合意～");
+    setKaomoji(
+      d.status === "error"
+        ? "(＝_＝;) 剛剛好像出了點狀況，檢查一下訊息吧"
+        : reviewStatus
+          ? `(´・ω・\`)a ${doneLabel}，可切換底片檢查或針對缺陷精修～`
+          : "ヾ(•ω•`)o 收工！主人看看這張合不合意～",
+    );
     loadSessionsHeaderOnly();
   });
 }
@@ -1298,11 +1365,19 @@ function appendMessageToDom(msg, opts = {}) {
   const bubble = document.createElement("div");
   bubble.className = `msg-bubble ${msg.role === "user" ? "user" : "assistant"} ${msg.kind || ""}`;
 
-  const body = document.createElement("div");
-  body.textContent = msg.content || "";
-  bubble.appendChild(body);
-
   const meta = msg.meta || {};
+  const linkedVer = meta.version_id
+    ? (state.currentSession?.versions || []).find((v) => v.version_id === meta.version_id)
+    : null;
+  const linkedStatus = getReviewStatusLabel(linkedVer);
+  let content = msg.content || "";
+  if (linkedStatus) {
+    content = content.replace(/刷新最佳版本/g, linkedStatus);
+  }
+
+  const body = document.createElement("div");
+  body.textContent = content;
+  bubble.appendChild(body);
   if (Array.isArray(meta.council) && meta.council.length) {
     const councilBox = document.createElement("div");
     councilBox.className = "council-card";
@@ -1339,7 +1414,11 @@ function appendMessageToDom(msg, opts = {}) {
     const row = document.createElement("div");
     row.className = "msg-meta-row";
     const span = document.createElement("span");
-    span.textContent = meta.promoted ? "★ 刷新最佳版本" : "已保留歷史比較";
+    span.textContent = linkedStatus
+      ? `⚠ ${linkedStatus}`
+      : meta.promoted && (!linkedVer || isVersionBest(linkedVer))
+        ? "★ 刷新最佳版本"
+        : "已保留歷史比較";
     const jump = document.createElement("button");
     jump.type = "button";
     jump.className = "msg-jump-btn";
@@ -1402,9 +1481,11 @@ function renderFilmstrip(versions, activeId) {
       });
     }
 
+    const markedBest = isVersionBest(v);
+    const reviewStatus = getReviewStatusLabel(v);
     btn.classList.toggle("active", v.version_id === activeId);
-    btn.classList.toggle("best", Boolean(v.is_best));
-    btn.title = `第 ${v.round_index} 輪 · Seed ${v.seed}`;
+    btn.classList.toggle("best", markedBest);
+    btn.title = `第 ${v.round_index} 輪 · Seed ${v.seed}${reviewStatus ? ` · ${reviewStatus}` : ""}`;
 
     const badge = btn.querySelector(".thumb-badge");
     if (badge) {
@@ -1412,12 +1493,12 @@ function renderFilmstrip(versions, activeId) {
     }
 
     let crown = btn.querySelector(".thumb-crown");
-    if (v.is_best && !crown) {
+    if (markedBest && !crown) {
       crown = document.createElement("span");
       crown.className = "thumb-crown";
       crown.textContent = "★";
       btn.appendChild(crown);
-    } else if (!v.is_best && crown) {
+    } else if (!markedBest && crown) {
       crown.remove();
     }
 
@@ -1456,7 +1537,7 @@ function renderStage(versionId) {
   el("canvas-empty").classList.add("hidden");
   el("canvas-toolbar").classList.remove("hidden");
 
-  const bestVer = versions.find((v) => v.is_best) || versions[0];
+  const bestVer = versions.find((v) => isVersionBest(v)) || versions.find((v) => v.is_best) || versions[0];
   let compareLeftVer = bestVer && bestVer.version_id !== ver.version_id
     ? bestVer
     : versions.find((v) => v.version_id !== ver.version_id);
@@ -1467,21 +1548,27 @@ function renderStage(versionId) {
     el("compare-view").classList.remove("hidden");
     el("compare-base-img").src = compareLeftVer.image_url;
     el("compare-curr-img").src = ver.image_url;
-    el("compare-left-label").textContent = `${compareLeftVer.is_best ? "★ 最佳 " : ""}R${compareLeftVer.round_index} (${compareLeftVer.score ?? "-"})`;
-    el("compare-right-label").textContent = `${ver.is_best ? "★ 最佳 " : "檢視 "}R${ver.round_index} (${ver.score ?? "-"})`;
+    el("compare-left-label").textContent = `${isVersionBest(compareLeftVer) ? "★ 最佳 " : ""}R${compareLeftVer.round_index} (${compareLeftVer.score ?? "-"})`;
+    el("compare-right-label").textContent = `${isVersionBest(ver) ? "★ 最佳 " : "檢視 "}R${ver.round_index} (${ver.score ?? "-"})`;
   } else {
     el("compare-view").classList.add("hidden");
     el("single-view").classList.remove("hidden");
     el("stage-main-img").src = ver.image_url;
   }
 
-  el("stage-ver-badge").textContent = ver.is_best ? `★ R${ver.round_index} BEST` : `R${ver.round_index}`;
+  const verStatus = getReviewStatusLabel(ver);
+  el("stage-ver-badge").textContent = isVersionBest(ver)
+    ? `★ R${ver.round_index} BEST`
+    : verStatus
+      ? `R${ver.round_index} · ${verStatus}`
+      : `R${ver.round_index}`;
   el("stage-ver-meta").textContent = `${ver.engine} · ${ver.model || "default"} · Seed ${ver.seed}`;
   el("btn-download-img").href = ver.image_url;
   el("btn-download-img").download = ver.filename || "atelier.png";
-  el("btn-toggle-compare").textContent = state.compareMode ? "關閉對比" : "雙圖對比";
+  el("btn-toggle-compare").textContent = state.compareMode ? "關閉對比" : "對比";
 
   renderCritique(ver);
+  syncLightboxView();
 }
 
 function renderCritique(ver) {
@@ -1499,12 +1586,14 @@ function renderCritique(ver) {
   const ring = el("score-ring-fg");
   const circumference = 314.16;
 
+  const anatomyLabel = el("sub-anatomy-label");
   if (!c) {
     el("critique-score-num").textContent = "--";
     ring.style.strokeDashoffset = String(circumference);
     el("critique-pass-badge").textContent = "未跑視覺驗收";
     el("critique-pass-badge").classList.remove("ok");
     el("critique-summary-text").textContent = "此版本為單次出圖或尚未啟用自動視覺驗收，可由你手動檢視或點擊「以此圖微調」。";
+    if (anatomyLabel) anatomyLabel.textContent = "結構手部";
     ["character", "composition", "anatomy", "aesthetics"].forEach((k) => {
       el(`sub-${k}`).style.width = "0%";
       el(`sub-${k}-val`).textContent = "-";
@@ -1532,15 +1621,20 @@ function renderCritique(ver) {
   ring.style.strokeDashoffset = String(circumference * (1 - score / 100));
 
   const passBadge = el("critique-pass-badge");
-  passBadge.textContent = c.passed ? "✓ 驗收通過" : "✕ 需要修正";
-  passBadge.classList.toggle("ok", Boolean(c.passed));
+  const reviewStatus = getReviewStatusLabel(ver);
+  const reviewOk = Boolean(c.passed) && !reviewStatus;
+  passBadge.textContent = reviewOk ? "✓ 驗收通過" : reviewStatus ? `✕ ${reviewStatus}` : "✕ 需要修正";
+  passBadge.classList.toggle("ok", reviewOk);
   el("critique-summary-text").textContent = c.summary_zh || "";
 
   const subs = c.subscores || {};
+  const structureUnverified = hasUnverifiedStructure(c);
+  if (anatomyLabel) anatomyLabel.textContent = structureUnverified ? "結構未核實" : "結構手部";
   ["character", "composition", "anatomy", "aesthetics"].forEach((k) => {
     const val = Number(subs[k]) || 0;
-    el(`sub-${k}`).style.width = `${Math.max(0, Math.min(100, val))}%`;
-    el(`sub-${k}-val`).textContent = String(val);
+    const unverified = k === "anatomy" && structureUnverified;
+    el(`sub-${k}`).style.width = unverified ? "0%" : `${Math.max(0, Math.min(100, val))}%`;
+    el(`sub-${k}-val`).textContent = unverified ? "未核實" : String(val);
   });
 
   const cl = el("critique-checklist");
@@ -1564,6 +1658,49 @@ function renderCritique(ver) {
       li.textContent = `⚠ ${d}`;
       dl.appendChild(li);
     }
+  }
+}
+
+function toggleMoreToolsMenu(forceState = null) {
+  const menu = el("canvas-more-menu");
+  const btn = el("btn-more-tools");
+  if (!menu || !btn) return;
+  const open = forceState !== null ? Boolean(forceState) : menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !open);
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function syncLightboxView() {
+  const lb = el("lightbox");
+  if (!lb || lb.classList.contains("hidden")) return;
+  const versions = state.currentSession?.versions || [];
+  const idx = versions.findIndex((v) => v.version_id === state.selectedVersionId);
+  const ver = idx >= 0 ? versions[idx] : null;
+  if (!ver) return;
+  el("lightbox-img").src = ver.image_url;
+  const cap = el("lightbox-caption");
+  if (cap) {
+    const scoreStr = ver.score != null ? ` · ${ver.score}分` : "";
+    const bestTag = isVersionBest(ver) ? "★ " : "";
+    cap.textContent = `${bestTag}R${ver.round_index}${scoreStr} · Seed ${ver.seed ?? "-"} · ${idx + 1} / ${versions.length}`;
+  }
+  const prevBtn = el("btn-lightbox-prev");
+  const nextBtn = el("btn-lightbox-next");
+  if (prevBtn) prevBtn.disabled = idx <= 0;
+  if (nextBtn) nextBtn.disabled = idx < 0 || idx >= versions.length - 1;
+}
+
+function stepVersion(delta) {
+  const versions = state.currentSession?.versions || [];
+  if (!versions.length) return;
+  const curIdx = versions.findIndex((v) => v.version_id === state.selectedVersionId);
+  const baseIdx = curIdx >= 0 ? curIdx : versions.length - 1;
+  const nextIdx = Math.max(0, Math.min(versions.length - 1, baseIdx + delta));
+  if (nextIdx !== baseIdx) {
+    const targetVer = versions[nextIdx];
+    state.selectedVersionId = targetVer.version_id;
+    renderFilmstrip(versions, targetVer.version_id);
+    renderStage(targetVer.version_id);
   }
 }
 
@@ -1802,8 +1939,35 @@ function bindEvents() {
 
   el("btn-boss-key").addEventListener("click", () => toggleBossMode(true));
   el("btn-exit-boss").addEventListener("click", () => toggleBossMode(false));
+
+  el("btn-more-tools")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMoreToolsMenu();
+  });
+  document.querySelectorAll("#canvas-more-menu .menu-tool-btn").forEach((btn) => {
+    btn.addEventListener("click", () => toggleMoreToolsMenu(false));
+  });
+  document.addEventListener("click", (e) => {
+    const wrap = el("btn-more-tools")?.closest(".more-tools-wrap");
+    if (wrap && !wrap.contains(e.target)) {
+      toggleMoreToolsMenu(false);
+    }
+  });
+
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      const lb = el("lightbox");
+      if (lb && !lb.classList.contains("hidden")) {
+        lb.classList.add("hidden");
+        state.lastEscTime = 0;
+        return;
+      }
+      const moreMenu = el("canvas-more-menu");
+      if (moreMenu && !moreMenu.classList.contains("hidden")) {
+        toggleMoreToolsMenu(false);
+        state.lastEscTime = 0;
+        return;
+      }
       const now = Date.now();
       if (now - state.lastEscTime < 450) {
         toggleBossMode();
@@ -1816,20 +1980,8 @@ function bindEvents() {
     const activeTag = document.activeElement?.tagName;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(activeTag)) return;
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-      const versions = state.currentSession?.versions || [];
-      if (!versions.length) return;
-      const curIdx = versions.findIndex((v) => v.version_id === state.selectedVersionId);
-      const baseIdx = curIdx >= 0 ? curIdx : versions.length - 1;
-      const nextIdx = e.key === "ArrowLeft"
-        ? Math.max(0, baseIdx - 1)
-        : Math.min(versions.length - 1, baseIdx + 1);
-      if (nextIdx !== baseIdx) {
-        e.preventDefault();
-        const targetVer = versions[nextIdx];
-        state.selectedVersionId = targetVer.version_id;
-        renderFilmstrip(versions, targetVer.version_id);
-        renderStage(targetVer.version_id);
-      }
+      e.preventDefault();
+      stepVersion(e.key === "ArrowLeft" ? -1 : 1);
     }
   });
 
@@ -2176,10 +2328,18 @@ function bindEvents() {
   el("stage-main-img").addEventListener("click", () => {
     const src = el("stage-main-img").src;
     if (!src) return;
-    el("lightbox-img").src = src;
     el("lightbox").classList.remove("hidden");
+    syncLightboxView();
   });
 
+  el("btn-lightbox-prev")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stepVersion(-1);
+  });
+  el("btn-lightbox-next")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stepVersion(1);
+  });
   el("btn-close-lightbox").addEventListener("click", () => el("lightbox").classList.add("hidden"));
   el("lightbox").addEventListener("click", (e) => {
     if (e.target === el("lightbox")) el("lightbox").classList.add("hidden");

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>Project Ero — Atelier · 印刷畫室工作檯</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect x='4' y='4' width='56' height='56' rx='12' fill='%23c64b32'/%3E%3Crect x='9' y='9' width='46' height='46' rx='8' fill='none' stroke='%23fffaf4' stroke-opacity='0.35' stroke-width='2'/%3E%3Ctext x='32' y='43' text-anchor='middle' font-size='32' font-weight='800' fill='%23fffaf4' font-family='serif'%3E%E5%8D%B0%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body>
@@ -188,21 +189,21 @@
           <div id="cockpit-hud" class="cockpit-hud" aria-label="太空船駕駛艙遙測儀表">
             <div class="hud-grid">
               <div class="hud-card">
-                <div class="hud-card-hdr"><span>⏱ 任務計時 / 流速</span><span id="hud-total-time" class="hud-val-accent">00:00</span></div>
-                <div id="hud-stage-breakdown" class="hud-sub">企劃 0s · 算圖 0s · 驗收 0s · 精描 0s</div>
+                <div class="hud-card-hdr"><span>⏱ 計時</span><span id="hud-total-time" class="hud-val-accent">00:00</span></div>
+                <div id="hud-stage-breakdown" class="hud-sub">企0s·畫0s·驗0s·精0s</div>
                 <div id="hud-speed-eta" class="hud-mono">--t/s · --it/s · --s</div>
               </div>
               <div class="hud-card">
-                <div class="hud-card-hdr"><span>🌡 GPU 戰情</span><span id="hud-gpu-util" class="hud-val-accent">--%</span></div>
+                <div class="hud-card-hdr"><span>🌡 GPU</span><span id="hud-gpu-util" class="hud-val-accent">--%</span></div>
                 <div class="hud-kv-row">
-                  <span id="hud-gpu-temp" class="hud-metric">🔥 --°C</span>
-                  <span id="hud-gpu-power" class="hud-metric">⚡ --W</span>
-                  <span id="hud-gpu-fan" class="hud-metric">🌀 --%</span>
+                  <span id="hud-gpu-temp" class="hud-metric">🔥--°C</span>
+                  <span id="hud-gpu-power" class="hud-metric">⚡--W</span>
+                  <span id="hud-gpu-fan" class="hud-metric">🌀--%</span>
                 </div>
                 <div id="hud-gpu-name" class="hud-sub">等待 GPU 遙測…</div>
               </div>
               <div class="hud-card hud-scope-card">
-                <div class="hud-card-hdr"><span>📊 60s 波形</span><span class="hud-legend"><i class="leg-vram"></i>VRAM <i class="leg-temp"></i>°C</span></div>
+                <div class="hud-card-hdr"><span>📊 波形</span><span class="hud-legend"><i class="leg-vram"></i>VRAM<i class="leg-temp"></i>°C</span></div>
                 <canvas id="hud-scope-canvas" width="190" height="40"></canvas>
               </div>
               <div class="hud-card">
@@ -244,18 +245,23 @@
               <span id="stage-ver-meta" class="ver-meta">Seed -</span>
             </div>
             <div class="toolbar-actions">
-              <button id="btn-toggle-compare" class="tool-btn" type="button">雙圖對比</button>
-              <button id="btn-set-best" class="tool-btn gold" type="button">★ 設為最佳</button>
-              <button id="btn-refine-from" class="tool-btn" type="button">以此圖微調</button>
-              <button id="btn-repair-details" class="tool-btn" type="button" title="低重繪保留構圖並強制 ADetailer 精修手部與五官">🩹 修手修臉</button>
-              <button id="btn-reuse-params" class="tool-btn" type="button" title="將這張圖的種子、步數、CFG 與比例套用到參數欄">🔁 沿用參數</button>
-              <button id="btn-open-folder" class="tool-btn" type="button" title="在 Windows 檔案總管開啟此圖片資料夾">📂 開啟資料夾</button>
-              <button id="btn-upscale-extras" class="tool-btn pine" type="button">✨ 2x 超解析</button>
-              <button id="btn-upscale-sd" class="tool-btn" type="button">💎 SD 放大</button>
-              <button id="btn-contact-sheet" class="tool-btn" type="button">🎞 接觸表</button>
-              <button id="btn-export-lora" class="tool-btn" type="button">🎭 匯出LoRA包</button>
-              <button id="btn-copy-prompt" class="tool-btn" type="button">複製 Prompt</button>
-              <a id="btn-download-img" class="tool-btn" download>下載 PNG</a>
+              <button id="btn-toggle-compare" class="tool-btn" type="button" title="雙圖對比滑桿">對比</button>
+              <button id="btn-set-best" class="tool-btn gold" type="button" title="設為最佳基準版本">★ 最佳</button>
+              <button id="btn-refine-from" class="tool-btn" type="button" title="以此圖為基底進行 img2img 微調">微調</button>
+              <button id="btn-repair-details" class="tool-btn" type="button" title="低重繪保留構圖並強制 ADetailer 精修手部與五官">🩹 精修</button>
+              <button id="btn-upscale-extras" class="tool-btn pine" type="button" title="2x 超解析高清放大">✨ 2x</button>
+              <a id="btn-download-img" class="tool-btn" download title="下載原始 PNG 圖片">⬇ PNG</a>
+              <div class="more-tools-wrap">
+                <button id="btn-more-tools" class="tool-btn more-btn" type="button" aria-haspopup="true" aria-expanded="false" title="更多進階畫室工具">⋯ 更多</button>
+                <div id="canvas-more-menu" class="more-tools-menu hidden" role="menu" aria-label="進階畫室工具">
+                  <button id="btn-open-folder" class="menu-tool-btn" type="button" role="menuitem" title="在 Windows 檔案總管開啟此圖片資料夾">📂 開啟圖片資料夾</button>
+                  <button id="btn-reuse-params" class="menu-tool-btn" type="button" role="menuitem" title="將這張圖的種子、步數、CFG 與比例套用到參數欄">🔁 沿用這張參數</button>
+                  <button id="btn-upscale-sd" class="menu-tool-btn" type="button" role="menuitem">💎 SD 重繪放大</button>
+                  <button id="btn-contact-sheet" class="menu-tool-btn" type="button" role="menuitem">🎞 匯出接觸表</button>
+                  <button id="btn-export-lora" class="menu-tool-btn" type="button" role="menuitem">🎭 匯出 LoRA 資料集</button>
+                  <button id="btn-copy-prompt" class="menu-tool-btn" type="button" role="menuitem">📋 複製完整 Prompt</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -310,7 +316,7 @@
                 <span id="sub-composition-val">-</span>
               </div>
               <div class="subscore-row">
-                <span>結構手部</span>
+                <span id="sub-anatomy-label">結構手部</span>
                 <div class="subbar"><div id="sub-anatomy"></div></div>
                 <span id="sub-anatomy-val">-</span>
               </div>
@@ -614,9 +620,12 @@
   <!-- 全螢幕大圖 Lightbox -->
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="大圖檢視">
     <button id="btn-close-lightbox" class="lightbox-close" type="button" aria-label="關閉大圖">✕</button>
+    <button id="btn-lightbox-prev" class="lightbox-nav prev" type="button" aria-label="上一張版本">‹</button>
     <img id="lightbox-img" alt="全螢幕圖片預覽">
+    <button id="btn-lightbox-next" class="lightbox-nav next" type="button" aria-label="下一張版本">›</button>
+    <div id="lightbox-caption" class="lightbox-caption"></div>
   </div>
 
-  <script type="module" src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js?v=20261213-review-state"></script>
 </body>
 </html>
