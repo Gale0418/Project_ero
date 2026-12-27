@@ -18,11 +18,6 @@ PREFERENCES_PATH = Path(
     )
 )
 
-DEFAULT_USER_AVOID_TAGS = (
-    "large breasts, huge breasts, gigantic breasts, thick thighs, "
-    "dark skin, sweat, sweaty, backlighting, silhouette, bodysuit, latex, tattoo"
-)
-
 
 def merge_tag_lists(*parts: str) -> str:
     """Split comma-separated tag strings and deduplicate case-insensitively while preserving order."""
@@ -68,7 +63,7 @@ class PreferencesStore:
 
     def _defaults(self) -> dict[str, Any]:
         return {
-            "global_negative": DEFAULT_USER_AVOID_TAGS,
+            "global_negative": "",
             "global_positive_prefix": "",
             "enable_web_tag_lookup": True,
         }

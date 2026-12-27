@@ -13,8 +13,10 @@ from typing import Any
 import requests
 
 from core.settings import AD_PRESETS
-from webui.config import SD_WEBUI_DIR, SD_WEBUI_URL
+from webui.config import SD_WEBUI_DIR, SD_WEBUI_TIMEOUT, SD_WEBUI_URL
+from webui.generation_info import inline_loras
 from .base import EngineStatus, GenerationRequest, GenerationResult, ImageEngine
+from webui.storyboard_cast import build_scene_region_prompts
 
 _SDXL_KEYWORDS = (
     "xl",
@@ -128,7 +130,7 @@ class SDWebUIEngine(ImageEngine):
         self,
         base_url: str = SD_WEBUI_URL,
         webui_dir: Path = SD_WEBUI_DIR,
-        timeout: int = 600,
+        timeout: int = SD_WEBUI_TIMEOUT,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_url = f"{self.base_url}/sdapi/v1"
@@ -201,6 +203,10 @@ class SDWebUIEngine(ImageEngine):
             (s for s in (scripts_raw.get("txt2img") or []) if "forge couple" in str(s).lower()),
             None,
         )
+        forge_couple_img_script = next(
+            (s for s in (scripts_raw.get("img2img") or []) if "forge couple" in str(s).lower()),
+            None,
+        )
         caps = {
             "vaes": vaes,
             "upscalers": upscalers,
@@ -211,6 +217,7 @@ class SDWebUIEngine(ImageEngine):
             "has_sd_upscale": any("sd upscale" in s for s in img_scripts),
             "has_forge_couple": bool(forge_couple_script),
             "forge_couple_script": str(forge_couple_script) if forge_couple_script else "forge couple",
+            "has_forge_couple_img2img": bool(forge_couple_img_script),
         }
         any_probed_online = any(p is not None for p in (modules_probe, upscalers_probe, scripts_probe))
         if any_probed_online:
@@ -414,6 +421,14 @@ class SDWebUIEngine(ImageEngine):
             False,        # def_in_prompt
         ]
 
+    @staticmethod
+    def _build_forge_advanced_args(mappings: list[list[float]]) -> list[Any]:
+        """Build sd-forge-couple API arguments for Advanced normalized rectangles."""
+        return [
+            True, False, "Advanced", "\n", None, None, None, mappings,
+            "None", False, False, None, None, None, None, None, None,
+        ]
+
     def get_progress(self) -> dict[str, Any]:
         try:
             r = requests.get(f"{self.api_url}/progress?skip_current_image=true", timeout=2.0)
@@ -423,14 +438,15 @@ class SDWebUIEngine(ImageEngine):
             state = data.get("state") or {}
             job_count = int(state.get("job_count", 0))
             job_no = int(state.get("job_no", 0))
+            step = int(state.get("sampling_step", 0))
             return {
                 "progress": round(float(data.get("progress", 0.0)) * 100.0, 1),
-                "step": int(state.get("sampling_step", 0)),
+                "step": step,
                 "total_steps": int(state.get("sampling_steps", 0)),
                 "job_no": job_no,
                 "job_count": job_count,
                 "job": str(state.get("job") or ""),
-                "eta_relative": round(float(data.get("eta_relative", 0.0)), 1),
+                "eta_relative": round(float(data.get("eta_relative", 0.0)), 1) if step > 0 else 0.0,
                 "state": "running" if job_count > 0 else "idle",
             }
         except Exception:
@@ -458,10 +474,24 @@ class SDWebUIEngine(ImageEngine):
 
         final_prompt = append_loras_to_prompt(req.positive_prompt, req.loras)
         regions = [r.strip() for r in (req.couple_region_prompts or []) if str(r).strip()]
+        role_prompts, role_mappings = build_scene_region_prompts(req.scene_cast, req.scene_placements)
+        has_role_locks = bool(role_prompts)
+        if has_role_locks:
+            if not caps.get("has_forge_couple"):
+                raise RuntimeError("角色位置鎖定需要安裝並啟用 sd-forge-couple；已停止生成，避免靜默失去角色分區。")
+            if req.mode == "img2img" and not caps.get("has_forge_couple_img2img"):
+                raise RuntimeError("目前 SD WebUI 未回報 Forge Couple img2img 腳本；角色位置鎖定不支援此 img2img 請求。")
+            script_key = caps.get("forge_couple_script") or "forge couple"
+            # Advanced requires one prompt line per rectangle and coverage of the entire canvas.
+            # The shared line covers the background while the other lines are scoped to their actors.
+            mappings = [[0.0, 1.0, 0.0, 1.0, 0.5], *role_mappings]
+            alwayson[script_key] = {"args": self._build_forge_advanced_args(mappings)}
+            final_prompt = "\n".join(" ".join(line.splitlines()).strip() for line in [final_prompt, *role_prompts])
         if (
+            not has_role_locks
+            and
             req.couple_enabled
             and len(regions) >= 2
-            and req.mode == "txt2img"
             and caps.get("has_forge_couple")
         ):
             script_key = caps.get("forge_couple_script") or "forge couple"
@@ -534,10 +564,19 @@ class SDWebUIEngine(ImageEngine):
             used_seed = -1
         infotexts = info.get("infotexts") or []
         infotext = str(infotexts[0]) if infotexts else ""
+        if has_role_locks and (
+            "forge_couple_mode: advanced" not in infotext.lower() or "forge_couple: error" in infotext.lower()
+        ):
+            raise RuntimeError("Forge 回傳的生成資訊未確認 Advanced 角色分區，請檢查 Forge Couple 狀態。")
+        model = active_model or req.model
+        recorded_regions = [
+            {**placement, "prompt": line, "bounds": rect}
+            for placement, line, rect in zip(req.scene_placements, final_prompt.splitlines()[1:], role_mappings)
+        ]
         return GenerationResult(
             image_bytes=image_bytes,
             seed=used_seed,
-            model=active_model or req.model,
+            model=model,
             engine=self.engine_id,
             infotext=infotext,
             metadata={
@@ -545,6 +584,20 @@ class SDWebUIEngine(ImageEngine):
                 "vae": active_vae,
                 "clip_skip": active_clip_skip,
                 "enable_hr": bool(req.enable_hr and req.mode != "img2img"),
+                "generation": {
+                    "source": "engine_request",
+                    "model": model,
+                    "model_hash": info.get("sd_model_hash"),
+                    "seed": used_seed,
+                    "steps": payload["steps"],
+                    "cfg_scale": payload["cfg_scale"],
+                    "sampler": payload["sampler_name"],
+                    "scheduler": payload["scheduler"],
+                    "positive_prompt": payload["prompt"],
+                    "negative_prompt": payload["negative_prompt"],
+                    "loras": inline_loras(payload["prompt"]),
+                    "regions": recorded_regions,
+                },
             },
         )
 

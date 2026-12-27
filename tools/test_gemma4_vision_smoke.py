@@ -1,4 +1,4 @@
-"""Smoke test verifying Dreamsprite Gemma 4 E4B uncensored + mmproj vision support."""
+"""Smoke test verifying Atelier's Gemma 4 E4B and mmproj vision support."""
 
 from __future__ import annotations
 
@@ -14,20 +14,21 @@ from PIL import Image, ImageDraw
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-DREAMSPRITE_DIR = Path(r"D:\MyGame\Dreamsprite")
-LLAMA_SERVER_EXE = DREAMSPRITE_DIR / "tools" / "llama-server.exe"
-MODEL_PATH = DREAMSPRITE_DIR / "data" / "models" / "gemma-4-E4B-it-uncensored-Q8_0.gguf"
-MMPROJ_PATH = BASE_DIR / "data" / "models" / "mmproj-gemma-4-E4B-it-Q8_0.gguf"
+sys.path.insert(0, str(BASE_DIR))
+from webui.config import GEMMA_MMPROJ_PATH, GEMMA_MODEL_PATH, LLAMA_SERVER_EXE
+
+MODEL_PATH = GEMMA_MODEL_PATH
+MMPROJ_PATH = GEMMA_MMPROJ_PATH
 SMOKE_PORT = 11439
 
 
 def create_test_image_b64() -> str:
-    """Create a 256x256 image: blue background, large red circle, white 5-point star."""
-    img = Image.new("RGB", (256, 256), color=(24, 92, 214))
+    """Exercise the same image size as the full-body visual review."""
+    img = Image.new("RGB", (1024, 768), color=(24, 92, 214))
     draw = ImageDraw.Draw(img)
-    draw.ellipse((48, 48, 208, 208), fill=(220, 38, 38))
-    cx, cy = 128, 128
-    r_outer, r_inner = 42, 18
+    draw.ellipse((272, 144, 752, 624), fill=(220, 38, 38))
+    cx, cy = 512, 384
+    r_outer, r_inner = 126, 54
     points = []
     for i in range(10):
         angle = math.radians(-90 + i * 36)
@@ -77,6 +78,8 @@ def main() -> int:
         "-c", "4096",
         "-np", "1",
         "-t", "8",
+        "-b", "512",
+        "-ub", "512",
         "--reasoning", "off",
         "--no-webui",
         "--log-colors", "off",

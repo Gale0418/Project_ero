@@ -38,6 +38,10 @@ class GenerationRequest:
     couple_direction: str = "Horizontal"
     couple_global_prompt: str = ""
     couple_region_prompts: list[str] = field(default_factory=list)
+    # Named scene roles use per-character conditioning regions. Each item is a
+    # normalized {id, name, appearance} record plus a placement reference.
+    scene_cast: list[dict[str, Any]] = field(default_factory=list)
+    scene_placements: list[dict[str, Any]] = field(default_factory=list)
     loras: list[dict[str, Any]] = field(default_factory=list)
 
 

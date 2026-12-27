@@ -13,8 +13,10 @@ import uuid
 import requests
 
 from webui.config import COMFYUI_PORTABLE_DIR, COMFYUI_URL
+from webui.generation_info import comfy_generation
 from .base import EngineStatus, GenerationRequest, GenerationResult, ImageEngine
 from .sd_webui import infer_model_profile, models_match
+from webui.storyboard_cast import build_scene_region_prompts
 
 SAMPLER_MAP: dict[str, tuple[str, str]] = {
     "euler a": ("euler_ancestral", "normal"),
@@ -232,6 +234,43 @@ class ComfyUIEngine(ImageEngine):
             "inputs": {"text": req.negative_prompt, "clip": clip_ref},
         }
 
+        scene_prompts, scene_mappings = build_scene_region_prompts(req.scene_cast, req.scene_placements)
+        positive_ref: list[Any] = ["2", 0]
+        if scene_prompts:
+            for idx, (prompt, rect) in enumerate(zip(scene_prompts, scene_mappings)):
+                encode_id = f"scene_encode_{idx}"
+                area_id = f"scene_area_{idx}"
+                combine_id = f"scene_combine_{idx}"
+                x1, x2, y1, y2, strength = rect
+                # ConditioningSetArea uses pixel units; snap to latent-aligned 8px
+                # boundaries so all three/six cells remain non-overlapping.
+                x = int(req.width * x1 // 8) * 8
+                y = int(req.height * y1 // 8) * 8
+                x_end = int(req.width * x2 // 8) * 8
+                y_end = int(req.height * y2 // 8) * 8
+                width = max(8, x_end - x)
+                height = max(8, y_end - y)
+                workflow[encode_id] = {
+                    "class_type": "CLIPTextEncode",
+                    "inputs": {"text": prompt, "clip": clip_ref},
+                }
+                workflow[area_id] = {
+                    "class_type": "ConditioningSetArea",
+                    "inputs": {
+                        "conditioning": [encode_id, 0],
+                        "width": width,
+                        "height": height,
+                        "x": x,
+                        "y": y,
+                        "strength": float(strength),
+                    },
+                }
+                workflow[combine_id] = {
+                    "class_type": "ConditioningCombine",
+                    "inputs": {"conditioning_1": positive_ref, "conditioning_2": [area_id, 0]},
+                }
+                positive_ref = [combine_id, 0]
+
         if is_img2img:
             workflow["4"] = {
                 "class_type": "LoadImage",
@@ -271,7 +310,7 @@ class ComfyUIEngine(ImageEngine):
                 "scheduler": scheduler,
                 "denoise": denoise,
                 "model": model_ref,
-                "positive": ["2", 0],
+                "positive": positive_ref,
                 "negative": ["3", 0],
                 "latent_image": latent_ref,
             },
@@ -336,7 +375,21 @@ class ComfyUIEngine(ImageEngine):
             if cancel_event is not None and cancel_event.is_set():
                 self.interrupt()
                 raise InterruptedError("生成已取消")
-            h = requests.get(f"{self.base_url}/history/{prompt_id}", timeout=10)
+            remaining = deadline - time.monotonic()
+            try:
+                h = requests.get(
+                    f"{self.base_url}/history/{prompt_id}",
+                    timeout=max(0.1, min(10.0, remaining)),
+                )
+            except requests.RequestException:
+                # ComfyUI may temporarily stop answering while loading or freeing a
+                # checkpoint. Keep polling the same prompt until its overall deadline.
+                delay = min(0.8, max(0.0, deadline - time.monotonic()))
+                if cancel_event is not None and hasattr(cancel_event, "wait"):
+                    cancel_event.wait(delay)
+                else:
+                    time.sleep(delay)
+                continue
             if h.ok:
                 payload = h.json()
                 if prompt_id in payload:
@@ -377,7 +430,14 @@ class ComfyUIEngine(ImageEngine):
             model=ckpt,
             engine=self.engine_id,
             infotext=f"ComfyUI prompt_id={prompt_id}, ckpt={ckpt}, seed={seed}",
-            metadata={"prompt_id": prompt_id, "workflow": workflow},
+            metadata={
+                "prompt_id": prompt_id,
+                "workflow": workflow,
+                "generation": {
+                    "source": "engine_request",
+                    **comfy_generation(workflow, placements=req.scene_placements),
+                },
+            },
         )
 
     def interrupt(self) -> bool:

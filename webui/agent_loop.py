@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import io
 import json
 from pathlib import Path
@@ -14,13 +14,22 @@ import time
 import uuid
 from typing import Any
 from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+from requests import RequestException
 
 from .config import BASE_DIR, DEFAULT_NEGATIVE_PROMPT, DEFAULT_TARGET_SCORE, MAX_ITERATIONS_CAP, MAX_STORYBOARD_SCENES, MIN_FREE_RAM_GB
 from .engines.base import GenerationRequest, ImageEngine
 from .engines.sd_webui import infer_model_profile, models_match
-from .llm_service import GemmaService, resolve_prompt_conflicts
+from .llm_service import (
+    GemmaService,
+    apply_night_lighting,
+    has_night_tag,
+    requests_night,
+    resolve_prompt_conflicts,
+    visual_brief_checks,
+)
 from .preferences import PreferencesStore, merge_tag_lists
 from .session_store import SessionStore
+from .storyboard_cast import normalize_scene_placements, normalize_storyboard_cast
 from .system_monitor import check_resource_admission
 from .tag_search import lookup_trending_hints
 
@@ -156,6 +165,11 @@ class RunRequest:
     denoise: float = 0.55
     refiner_model: str = ""
     refiner_denoise: float = 0.40
+    prompt_draft: dict[str, str] | None = None
+    storyboard_mode: str | None = None  # omitted by older API clients
+    storyboard_plan: dict[str, Any] | None = None
+    supervision: str | None = None
+    auto_review: bool = True
 
 
 @dataclass
@@ -165,6 +179,7 @@ class ActiveRun:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     started_at: float = field(default_factory=time.monotonic)
     stage: str = "queued"
+    storyboard_draft_id: str | None = None
     current_round: int = 0
     max_rounds: int = 1
     engine_id: str = "sd_webui"
@@ -305,10 +320,17 @@ class AtelierOrchestrator:
             }
 
     def start_run(self, req: RunRequest) -> str:
+        with self._run_lock:
+            return self._start_run_locked(req)
+
+    def _start_run_locked(self, req: RunRequest) -> str:
         if req.engine_id not in self.engines:
             raise ValueError(f"不支援的繪圖引擎：{req.engine_id}")
+        self.store.get_session(req.session_id)
+        if self._active_run is not None:
+            raise RuntimeError("目前已有繪圖任務在進行中，請等待完成或先按下中止。")
 
-        if req.mode in {"single", "chat"}:
+        if req.mode in {"single", "chat"} or (req.mode == "auto_loop" and not req.auto_review):
             max_rounds = 1
         elif req.mode == "tournament":
             max_rounds = 4
@@ -325,20 +347,56 @@ class AtelierOrchestrator:
             engine_id=req.engine_id,
         )
 
-        with self._run_lock:
-            self.store.get_session(req.session_id)
-            if self._active_run is not None:
-                raise RuntimeError("目前已有繪圖任務在進行中，請等待完成或先按下中止。")
-            self._active_run = active
-
         worker = threading.Thread(
             target=self._execute_run,
             args=(active, req),
             name=f"atelier-{run_id}",
             daemon=True,
         )
-        worker.start()
+        self._active_run = active
+        try:
+            worker.start()
+        except Exception:
+            self._active_run = None
+            raise
         return run_id
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        with self._run_lock:
+            session = self.store.get_session(session_id)
+            draft = session.get("storyboard_draft")
+            if self._active_run and self._active_run.session_id == session_id:
+                session["active_run_id"] = self._active_run.run_id
+            if (
+                draft and draft["status"] == "rendering"
+                and not session.get("active_run_id")
+            ):
+                draft["status"] = "pending"
+                draft["render_error"] = "上次繪製已中斷。重新核准即可接續未完成的分鏡。"
+            session.pop("_storyboard_request", None)
+            return session
+
+    def edit_storyboard(
+        self, session_id: str, draft_id: str, edits: dict[str, Any], *, approve: bool = False
+    ) -> dict[str, Any]:
+        with self._run_lock:
+            if self._active_run and (approve or self._active_run.session_id == session_id):
+                raise RuntimeError("請等目前的任務結束後再編輯或核准分鏡。")
+            if approve and edits.get("engine_id") and edits["engine_id"] not in self.engines:
+                raise ValueError("這個繪圖引擎目前無法使用。")
+            draft, settings = self.store.edit_storyboard(
+                session_id, draft_id, edits, approve=approve, recover_interrupted=True
+            )
+            if not approve:
+                return draft
+            try:
+                req = RunRequest(**settings)
+                req.storyboard_plan = draft
+                run_id = self._start_run_locked(req)
+            except Exception:
+                self.store.update_storyboard_render(session_id, draft_id, status="pending")
+                raise
+            return {"run_id": run_id}
 
     def delete_session_safe(self, session_id: str) -> bool:
         """Delete a session atomically under _run_lock so it never races with an active run or start_run."""
@@ -664,6 +722,8 @@ class AtelierOrchestrator:
                     "version_id": new_ver_id,
                     "promoted": True,
                     "council": (crit.get("council") or []) if score_note else [],
+                    "council_decision": crit.get("council_decision", "") if score_note else "",
+                    "council_diagnostic": crit.get("council_diagnostic", "") if score_note else "",
                 },
             )
             self.broker.publish(session_id, "chat_reply", {"message": msg})
@@ -694,7 +754,12 @@ class AtelierOrchestrator:
         fast_draft: bool = False,
         enable_hr: bool = False,
         auto_settings: dict[str, Any] | None = None,
+        scene_cast: list[dict[str, Any]] | None = None,
+        scene_placements: list[dict[str, Any]] | None = None,
+        keep_night: bool = False,
     ) -> GenerationRequest:
+        if keep_night:
+            pos, neg = apply_night_lighting(pos, neg)
         clean_pos, clean_neg = resolve_prompt_conflicts(pos, neg)
         eff_steps = min(int(req.steps), 16) if fast_draft else int(req.steps)
         eff_cfg = float(req.cfg_scale)
@@ -716,13 +781,16 @@ class AtelierOrchestrator:
                 eff_ad_models = list(auto_settings["adetailer_models"])
             couple_cfg = auto_settings.get("couple")
             if (
-                mode == "txt2img"
+                not scene_placements
+                and mode == "txt2img"
                 and isinstance(couple_cfg, dict)
                 and len(couple_cfg.get("regions") or []) >= 2
             ):
                 couple_enabled = True
                 couple_direction = str(couple_cfg.get("direction") or "Horizontal")
                 raw_global = str(couple_cfg.get("global") or clean_pos).strip()
+                if keep_night:
+                    raw_global, _ = apply_night_lighting(raw_global, clean_neg)
                 couple_global, _ = resolve_prompt_conflicts(raw_global, clean_neg)
                 couple_regions = [
                     resolve_prompt_conflicts(str(r), clean_neg)[0]
@@ -758,6 +826,8 @@ class AtelierOrchestrator:
             couple_direction=couple_direction,
             couple_global_prompt=couple_global,
             couple_region_prompts=couple_regions,
+            scene_cast=scene_cast or [],
+            scene_placements=scene_placements or [],
             loras=list(req.loras or []),
         )
 
@@ -785,6 +855,8 @@ class AtelierOrchestrator:
         prefix: str = "r",
         steps_override: int | None = None,
         cfg_override: float | None = None,
+        storyboard: dict[str, Any] | None = None,
+        generation: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bytes]:
         ver_id = f"ver_{uuid.uuid4().hex[:8]}"
         provenance = {
@@ -797,6 +869,10 @@ class AtelierOrchestrator:
             "negative_prompt": neg,
             "scene_title": scene_title,
         }
+        if storyboard is not None:
+            provenance["storyboard"] = storyboard
+        if generation is not None:
+            provenance["generation"] = generation
         final_bytes = _embed_png_metadata(image_bytes, provenance)
         filename = self.store.save_image_bytes(active.session_id, final_bytes, prefix=f"{prefix}{round_idx}")
         with Image.open(io.BytesIO(final_bytes)) as im:
@@ -827,6 +903,10 @@ class AtelierOrchestrator:
             "scene_title": scene_title,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
+        if storyboard is not None:
+            rec["storyboard"] = storyboard
+        if generation is not None:
+            rec["generation"] = generation
         self.store.add_version(active.session_id, rec)
         self._emit(active, "version_created", version=rec)
         return rec, final_bytes
@@ -885,7 +965,7 @@ class AtelierOrchestrator:
     ) -> tuple[list[tuple[str, dict[str, Any], bytes]], str]:
         """Switch checkpoint ONCE to req.refiner_model and batch-refine all settled panels via img2img."""
         ref_model = (req.refiner_model or "").strip()
-        if not ref_model or not items:
+        if not ref_model or not items or all(ver.get("passed") is False for _, ver, _ in items):
             return items, ""
         base_model = str(items[0][1].get("model") or req.model or "")
         if models_match(ref_model, base_model):
@@ -918,6 +998,9 @@ class AtelierOrchestrator:
         for idx, (label, base_ver, base_bytes) in enumerate(items, start=1):
             if active.cancel_event.is_set():
                 raise InterruptedError("二階段精描任務已中止")
+            if base_ver.get("passed") is False:
+                refined_items.append((label, base_ver, base_bytes))
+                continue
             self._emit(
                 active,
                 "stage_changed",
@@ -991,6 +1074,7 @@ class AtelierOrchestrator:
                 prefix=f"ref{idx}",
                 steps_override=ref_steps,
                 cfg_override=ref_cfg,
+                generation=res.metadata.get("generation"),
             )
             refined_items.append((label, r_ver, r_bytes))
             done_count += 1
@@ -1009,6 +1093,8 @@ class AtelierOrchestrator:
         engine: ImageEngine,
         best_ver: dict[str, Any],
     ) -> tuple[dict[str, Any], str]:
+        if best_ver.get("passed") is False:
+            return best_ver, ""
         try:
             active.stage = "deciding"
             self._emit(
@@ -1060,6 +1146,16 @@ class AtelierOrchestrator:
         sid = req.session_id
         try:
             session = self.store.get_session(sid)
+            if req.storyboard_plan is not None:
+                active.storyboard_draft_id = req.storyboard_plan["draft_id"]
+                self._emit(active, "run_started", mode=req.mode, engine_id=req.engine_id, max_rounds=active.max_rounds)
+                self._emit(active, "storyboard_preview", draft=req.storyboard_plan)
+                output_mode = req.storyboard_plan.get("output_mode", "storyboard")
+                if output_mode == "storyboard":
+                    self._render_storyboard(active, req, self.engines[req.engine_id])
+                else:
+                    self._render_approved_image_mode(active, req, session, output_mode)
+                return
             self.store.append_message(
                 sid,
                 "user",
@@ -1071,21 +1167,37 @@ class AtelierOrchestrator:
 
             if req.mode == "chat":
                 active.stage = "chatting"
-                self._emit(active, "stage_changed", stage="chatting", label="Gemma 美術導演思考回覆中…")
+                chat_message = req.message
+                chat_history = session.get("messages", [])
+                label = "Gemma 美術導演思考回覆中…"
+                if req.prompt_draft is not None:
+                    draft = req.prompt_draft
+                    chat_message = (
+                        "請在提示詞工作區和創作者一起修稿。簡述取捨，提供可貼回的英文標籤或改寫片段，"
+                        "分清正向與負向，維持創作者指定的構圖和角色設定，並讓創作者決定是否採用。\n\n"
+                        f"【正向提示詞草稿】\n{draft['positive_prompt'] or '（空白）'}\n\n"
+                        f"【負向提示詞草稿】\n{draft['negative_prompt'] or '（空白）'}\n\n"
+                        f"【創作者這次想討論的事】\n{req.message}"
+                    )
+                    chat_history = chat_history[-4:]
+                    label = "Gemma 正在閱讀提示詞草稿…"
+                self._emit(active, "stage_changed", stage="chatting", label=label)
                 if hasattr(self.llm, "chat_stream"):
                     chunks: list[str] = []
                     for delta in self.llm.chat_stream(
-                        req.message,
-                        history=session.get("messages", []),
+                        chat_message,
+                        history=chat_history,
                         character_bible=session.get("character_bible", ""),
                     ):
+                        if active.cancel_event.is_set():
+                            raise InterruptedError("對話已被使用者中止")
                         chunks.append(delta)
                         self._emit(active, "chat_delta", delta=delta)
                     reply = "".join(chunks)
                 else:
                     reply = self.llm.chat(
-                        req.message,
-                        history=session.get("messages", []),
+                        chat_message,
+                        history=chat_history,
                         character_bible=session.get("character_bible", ""),
                     )
                 if active.cancel_event.is_set():
@@ -1141,6 +1253,7 @@ class AtelierOrchestrator:
                     scene_count=req.scene_count,
                     history=session.get("messages", []),
                     character_bible=session.get("character_bible", ""),
+                    character_personality=session.get("character_personality", ""),
                     global_negative=global_neg,
                     clarify_round=req.clarify_round,
                     clarify_answers=req.clarify_answers,
@@ -1200,6 +1313,8 @@ class AtelierOrchestrator:
                     base_ver = cand_best
 
             force_gen = (req.mode in {"single", "tournament"}) or bool(req.base_version_id)
+            personality = session.get("character_personality") or ""
+            personality_context = {"character_personality": personality} if personality else {}
             if use_council:
                 plan = self.llm.plan_with_expert_council(
                     effective_message,
@@ -1209,7 +1324,10 @@ class AtelierOrchestrator:
                     global_positive_prefix=global_pos_prefix,
                     trending_tags=trending_tags,
                     current_best_version=base_ver,
+                    force_generate=force_gen,
                     on_progress=_on_plan_tokens,
+                    **personality_context,
+                    **({"user_reference_image_b64": req.reference_image_b64} if req.reference_image_b64 else {}),
                 )
             else:
                 plan = self.llm.plan_generation(
@@ -1223,23 +1341,29 @@ class AtelierOrchestrator:
                     user_reference_image_b64=req.reference_image_b64,
                     force_generate=force_gen,
                     on_progress=_on_plan_tokens,
+                    **personality_context,
                 )
 
             if active.cancel_event.is_set():
                 raise InterruptedError("任務已被使用者中止")
 
             if plan["action"] == "chat":
-                msg = self.store.append_message(sid, "assistant", plan["reply"], kind="chat")
+                msg = self.store.append_message(
+                    sid, "assistant", plan["reply"], kind="chat",
+                    meta={key: plan[key] for key in ("council", "council_decision", "council_diagnostic") if key in plan},
+                )
                 self._emit(active, "chat_reply", message=msg)
                 self._emit(active, "loop_finished", status="completed", best_version_id=session.get("best_version_id"))
                 return
 
-            effective_pos = merge_tag_lists(global_pos_prefix, plan["positive_prompt"])
+            effective_pos = merge_tag_lists(plan["positive_prompt"], global_pos_prefix)
             effective_neg = merge_tag_lists(
                 plan["negative_prompt"] or DEFAULT_NEGATIVE_PROMPT,
                 DEFAULT_NEGATIVE_PROMPT,
                 global_neg,
             )
+            if requests_night(effective_message) or has_night_tag(plan["positive_prompt"]):
+                effective_pos, effective_neg = apply_night_lighting(effective_pos, effective_neg)
 
             plan_msg = self.store.append_message(
                 sid,
@@ -1253,15 +1377,22 @@ class AtelierOrchestrator:
                     "checklist": plan["checklist"],
                     "trending_tags": trending_tags,
                     "council": plan.get("council") or [],
+                    "council_decision": plan.get("council_decision", ""),
+                    "council_diagnostic": plan.get("council_diagnostic", ""),
                     "mode": plan["mode"],
                 },
             )
             self._emit(active, "plan_ready", message=plan_msg, plan=plan)
 
-            if not engine.check_health().online:
-                raise RuntimeError(f"{engine.display_name} 目前離線，請先啟動繪圖引擎後再試！")
-
             if req.mode == "tournament":
+                if (req.supervision or req.storyboard_mode) == "supervised":
+                    self._save_image_mode_draft(
+                        active, effective_req, plan, effective_pos, effective_neg,
+                        output_mode="tournament", trending_tags=trending_tags,
+                    )
+                    return
+                if not engine.check_health().online:
+                    raise RuntimeError(f"{engine.display_name} 目前離線，請先啟動繪圖引擎後再試！")
                 self._run_tournament(
                     active,
                     effective_req,
@@ -1276,106 +1407,177 @@ class AtelierOrchestrator:
                 return
 
             llm_status = self.llm.status()
-            vision_available = bool(llm_status.get("vision_enabled")) and req.mode in {"auto_loop", "single"}
+            vision_available = bool(llm_status.get("vision_enabled")) and req.auto_review and req.mode in {"auto_loop", "single"}
 
-            cur_pos = effective_pos
-            cur_neg = effective_neg
-            cur_mode = "img2img" if (req.base_version_id or plan["mode"] == "img2img") and base_ver is not None else "txt2img"
-            cur_denoise = float(req.denoise if req.base_version_id else plan.get("denoise", 0.55))
-            cur_seed = int(req.seed)
-            parent_ver = base_ver if cur_mode == "img2img" else None
-
-            best_ver: dict[str, Any] | None = None
-            best_score: int = -1
-            no_improve_streak = 0
-            final_summary = ""
-            aborted_early = False
-
-            for round_idx in range(1, active.max_rounds + 1):
-                if active.cancel_event.is_set():
-                    raise InterruptedError("任務已被使用者中止")
-
-                admitted, ram_msg, _ = check_resource_admission(self.min_free_ram_gb)
-                if not admitted:
-                    aborted_early = True
-                    err_msg = self.store.append_message(sid, "assistant", f"⚠ {ram_msg}", kind="system")
-                    self._emit(active, "chat_reply", message=err_msg)
-                    break
-
-                active.current_round = round_idx
-                active.stage = "generating"
-                self._emit(
-                    active,
-                    "stage_changed",
-                    stage="generating",
-                    round=round_idx,
-                    max_rounds=active.max_rounds,
-                    label=f"② 第 {round_idx}/{active.max_rounds} 輪：{engine.display_name} 快速算圖中…",
+            if req.mode == "single" and (req.supervision or req.storyboard_mode) == "supervised":
+                self._save_image_mode_draft(
+                    active, effective_req, plan, effective_pos, effective_neg,
+                    output_mode="single", trending_tags=trending_tags,
                 )
+                return
 
-                init_bytes: bytes | None = None
-                if cur_mode == "img2img" and parent_ver is not None:
-                    init_bytes = self.store.get_image_path(sid, parent_ver["filename"]).read_bytes()
+            self._run_image_loop(
+                active, effective_req, session, engine, plan,
+                pos=effective_pos,
+                neg=effective_neg,
+                effective_message=effective_message,
+                global_neg=global_neg,
+                global_pos_prefix=global_pos_prefix,
+                base_ver=base_ver,
+                vision_available=vision_available,
+            )
+        except InterruptedError as exc:
+            self._return_storyboard_to_pending(active, str(exc))
+            msg = self.store.append_message(sid, "assistant", f"⏹ {exc}", kind="system")
+            self._emit(active, "chat_reply", message=msg)
+            self._emit(active, "loop_finished", status="cancelled")
+        except Exception as exc:
+            self._return_storyboard_to_pending(active, str(exc))
+            err_msg = self.store.append_message(sid, "assistant", f"⚠ 執行中斷：{exc}", kind="error")
+            self._emit(active, "chat_reply", message=err_msg)
+            self._emit(active, "loop_finished", status="error", error=str(exc))
+        finally:
+            with self._run_lock:
+                if self._active_run is active:
+                    self._active_run = None
 
-                # Taguchi speed optimization: fast draft during exploration rounds when vision loop is active
-                is_fast_draft = (
-                    engine.engine_id == "sd_webui"
-                    and vision_available
-                    and req.mode == "auto_loop"
-                    and req.hires_mode == "final_only"
-                    and active.max_rounds > 1
+    def _run_image_loop(
+        self,
+        active: ActiveRun,
+        req: RunRequest,
+        session: dict[str, Any],
+        engine: ImageEngine,
+        plan: dict[str, Any],
+        *,
+        pos: str,
+        neg: str,
+        effective_message: str,
+        global_neg: str,
+        global_pos_prefix: str,
+        base_ver: dict[str, Any] | None,
+        vision_available: bool,
+    ) -> None:
+        sid = req.session_id
+        approved_draft = active.storyboard_draft_id is not None
+        review_intent = pos if approved_draft and pos != plan.get("positive_prompt") else effective_message
+        required_checks = visual_brief_checks(pos, review_intent)
+        night_scene = has_night_tag(pos)
+        if not engine.check_health().online:
+            raise RuntimeError(f"{engine.display_name} 目前離線，請先啟動繪圖引擎後再試！")
+
+        cur_pos = pos
+        cur_neg = neg
+        cur_mode = "img2img" if (req.base_version_id or plan["mode"] == "img2img") and base_ver is not None else "txt2img"
+        cur_denoise = float(req.denoise if req.base_version_id else plan.get("denoise", 0.55))
+        cur_seed = int(req.seed)
+        parent_ver = base_ver if cur_mode == "img2img" else None
+
+        best_ver: dict[str, Any] | None = None
+        best_score: int = -1
+        no_improve_streak = 0
+        final_summary = ""
+        aborted_early = False
+
+        for round_idx in range(1, active.max_rounds + 1):
+            if active.cancel_event.is_set():
+                raise InterruptedError("任務已被使用者中止")
+
+            admitted, ram_msg, _ = check_resource_admission(self.min_free_ram_gb)
+            if not admitted:
+                if approved_draft:
+                    raise RuntimeError(ram_msg)
+                aborted_early = True
+                err_msg = self.store.append_message(sid, "assistant", f"⚠ {ram_msg}", kind="system")
+                self._emit(active, "chat_reply", message=err_msg)
+                break
+
+            active.current_round = round_idx
+            active.stage = "generating"
+            self._emit(
+                active,
+                "stage_changed",
+                stage="generating",
+                round=round_idx,
+                max_rounds=active.max_rounds,
+                label=(
+                    "② 正在繪製已核准的單圖…" if approved_draft
+                    else f"② 第 {round_idx}/{active.max_rounds} 輪：{engine.display_name} 快速算圖中…"
+                ),
+            )
+
+            init_bytes: bytes | None = None
+            if cur_mode == "img2img" and parent_ver is not None:
+                init_bytes = self.store.get_image_path(sid, parent_ver["filename"]).read_bytes()
+
+            # Taguchi speed optimization: fast draft during exploration rounds when vision loop is active
+            is_fast_draft = (
+                engine.engine_id == "sd_webui"
+                and vision_available
+                and req.mode == "auto_loop"
+                and req.hires_mode == "final_only"
+                and active.max_rounds > 1
+            )
+            defer_hr_to_refiner = bool(req.refiner_model.strip())
+            use_hr_this_round = (
+                not defer_hr_to_refiner
+                and cur_mode == "txt2img"
+                and (
+                    req.hires_mode == "always"
+                    or (req.hires_mode == "final_only" and not vision_available)
                 )
-                defer_hr_to_refiner = bool(req.refiner_model.strip())
-                use_hr_this_round = (
-                    not defer_hr_to_refiner
-                    and cur_mode == "txt2img"
-                    and (
-                        req.hires_mode == "always"
-                        or (req.hires_mode == "final_only" and not vision_available)
-                    )
+            )
+
+            gen_req = self._build_gen_request(
+                req,
+                pos=cur_pos,
+                neg=cur_neg,
+                mode=cur_mode,
+                seed=cur_seed,
+                init_bytes=init_bytes,
+                denoise=cur_denoise,
+                fast_draft=is_fast_draft,
+                enable_hr=use_hr_this_round,
+                auto_settings=plan.get("auto_settings"),
+                keep_night=night_scene and not approved_draft,
+            )
+            gen_result = self._generate_with_progress(active, engine, gen_req)
+
+            version_record, final_bytes = self._save_version(
+                active,
+                req,
+                round_idx=round_idx,
+                image_bytes=gen_result.image_bytes,
+                engine_name=gen_result.engine,
+                model_name=gen_result.model,
+                seed=gen_result.seed,
+                mode=cur_mode,
+                pos=gen_req.positive_prompt,
+                neg=gen_req.negative_prompt,
+                parent_id=parent_ver["version_id"] if parent_ver else None,
+                denoise=cur_denoise if cur_mode == "img2img" else 1.0,
+                is_best=(best_ver is None and not vision_available),
+                steps_override=gen_req.steps,
+                cfg_override=gen_req.cfg_scale,
+                generation=gen_result.metadata.get("generation"),
+            )
+            if approved_draft:
+                draft = self.store.update_storyboard_render(
+                    sid, active.storyboard_draft_id, scene_no=1, version_id=version_record["version_id"]
                 )
+                if draft is not None:
+                    self._emit(active, "storyboard_preview", draft=draft)
 
-                gen_req = self._build_gen_request(
-                    req,
-                    pos=cur_pos,
-                    neg=cur_neg,
-                    mode=cur_mode,
-                    seed=cur_seed,
-                    init_bytes=init_bytes,
-                    denoise=cur_denoise,
-                    fast_draft=is_fast_draft,
-                    enable_hr=use_hr_this_round,
-                    auto_settings=plan.get("auto_settings"),
-                )
-                gen_result = self._generate_with_progress(active, engine, gen_req)
+            if not vision_available:
+                best_ver = version_record
+                final_summary = f"已完成繪製（第 {round_idx} 輪，Seed `{gen_result.seed}`）。"
+                if not req.auto_review:
+                    final_summary += "本次未執行自動驗收，請人工檢視圖片。"
+                elif req.mode == "auto_loop" or approved_draft:
+                    final_summary += "目前 Gemma Vision 未啟用，請直接檢視圖片。"
+                break
 
-                version_record, final_bytes = self._save_version(
-                    active,
-                    req,
-                    round_idx=round_idx,
-                    image_bytes=gen_result.image_bytes,
-                    engine_name=gen_result.engine,
-                    model_name=gen_result.model,
-                    seed=gen_result.seed,
-                    mode=cur_mode,
-                    pos=cur_pos,
-                    neg=cur_neg,
-                    parent_id=parent_ver["version_id"] if parent_ver else None,
-                    denoise=cur_denoise if cur_mode == "img2img" else 1.0,
-                    is_best=(best_ver is None and not vision_available),
-                    steps_override=gen_req.steps,
-                    cfg_override=gen_req.cfg_scale,
-                )
-
-                if not vision_available:
-                    best_ver = version_record
-                    final_summary = (
-                        f"已完成繪製！（第 {round_idx} 輪，Seed `{gen_result.seed}`）。"
-                        + ("目前 Gemma Vision 未啟用，由你直接檢視圖片並告訴我哪裡要修～" if req.mode == "auto_loop" else "")
-                    )
-                    break
-
-                active.stage = "critiquing"
+            active.stage = "critiquing"
+            if not approved_draft:
                 crit_label = (
                     f"③ 第 {round_idx}/{active.max_rounds} 輪：動態專家團看圖驗收開會中…"
                     if req.use_expert_council
@@ -1389,55 +1591,66 @@ class AtelierOrchestrator:
                     max_rounds=active.max_rounds,
                     label=crit_label,
                 )
-                def _on_critique_tokens(tok_n: int) -> None:
-                    active.record_tokens(tok_n)
-                    self._emit(
-                        active,
-                        "stage_changed",
-                        stage="critiquing",
-                        round=round_idx,
-                        max_rounds=active.max_rounds,
-                        label=f"③ 第 {round_idx}/{active.max_rounds} 輪看圖評分中（已輸出 {tok_n} tokens）…",
-                    )
-
-                critique = self.llm.critique_image(
-                    final_bytes,
-                    user_request=effective_message,
-                    positive_prompt=cur_pos,
-                    negative_prompt=cur_neg,
-                    checklist=plan["checklist"],
-                    character_bible=session.get("character_bible", ""),
-                    global_negative=global_neg,
-                    round_index=round_idx,
-                    target_score=req.target_score,
-                    use_expert_council=bool(req.use_expert_council),
-                    on_progress=_on_critique_tokens,
-                )
-
-                score = int(critique.get("overall_score", 0))
-                promoted = best_ver is None or score > best_score
-                if promoted:
-                    best_score = score
-                    best_ver = self.store.update_version_critique(sid, version_record["version_id"], critique, promote_to_best=True)
-                    no_improve_streak = 0
-                    decision_note = f"刷新最佳紀錄（{score}/100）★"
-                else:
-                    self.store.update_version_critique(sid, version_record["version_id"], critique, promote_to_best=False)
-                    no_improve_streak += 1
-                    active.backtracks += 1
-                    decision_note = f"分數 {score} 未超越最佳版（第 {best_ver['round_index']} 輪 {best_score}/100），觸發版本保護回溯"
-
+            def _on_critique_tokens(tok_n: int) -> None:
+                active.record_tokens(tok_n)
                 self._emit(
                     active,
-                    "critique_ready",
-                    version_id=version_record["version_id"],
-                    critique=critique,
-                    promoted=promoted,
-                    best_version_id=best_ver["version_id"],
-                    best_score=best_score,
-                    decision_note=decision_note,
+                    "stage_changed",
+                    stage="critiquing",
+                    round=round_idx,
+                    max_rounds=active.max_rounds,
+                    label=(
+                        f"③ 單圖驗收中（已輸出 {tok_n} tokens）…" if approved_draft
+                        else f"③ 第 {round_idx}/{active.max_rounds} 輪看圖評分中（已輸出 {tok_n} tokens）…"
+                    ),
                 )
 
+            critique = self.llm.critique_image(
+                final_bytes,
+                user_request=effective_message,
+                positive_prompt=gen_req.positive_prompt,
+                negative_prompt=gen_req.negative_prompt,
+                checklist=plan["checklist"],
+                character_bible=session.get("character_bible", ""),
+                global_negative=global_neg,
+                round_index=round_idx,
+                target_score=req.target_score,
+                use_expert_council=bool(req.use_expert_council),
+                **({"required_checks": required_checks} if required_checks else {}),
+                on_progress=_on_critique_tokens,
+            )
+            if approved_draft and active.cancel_event.is_set():
+                raise InterruptedError("單圖驗收已中止")
+
+            score = int(critique.get("overall_score", 0))
+            # The best available draft is still useful for retries, even if none passed.
+            passed = critique.get("passed") is True and score >= req.target_score
+            promoted = best_ver is None or (passed, score) > (best_ver.get("passed") is True, best_score)
+            if promoted:
+                best_score = score
+                best_ver = self.store.update_version_critique(sid, version_record["version_id"], critique, promote_to_best=True)
+                no_improve_streak = 0
+                decision_note = "驗收未通過，保留待修版"
+                if passed:
+                    decision_note = f"單圖驗收 {score}/100" if approved_draft else f"刷新最佳紀錄（{score}/100）★"
+            else:
+                self.store.update_version_critique(sid, version_record["version_id"], critique, promote_to_best=False)
+                no_improve_streak += 1
+                active.backtracks += 1
+                decision_note = f"未通過，保留第 {best_ver['round_index']} 輪待修版（{best_score}/100）"
+
+            self._emit(
+                active,
+                "critique_ready",
+                version_id=version_record["version_id"],
+                critique=critique,
+                promoted=promoted and passed,
+                best_version_id=best_ver["version_id"],
+                best_score=best_score,
+                decision_note=decision_note,
+            )
+
+            if not approved_draft:
                 round_msg = self.store.append_message(
                     sid,
                     "assistant",
@@ -1447,116 +1660,125 @@ class AtelierOrchestrator:
                         "version_id": version_record["version_id"],
                         "score": score,
                         "passed": critique.get("passed"),
-                        "promoted": promoted,
+                        "promoted": promoted and passed,
                         "council": critique.get("council") or [],
+                        "council_decision": critique.get("council_decision", ""),
+                        "council_diagnostic": critique.get("council_diagnostic", ""),
                     },
                 )
                 self._emit(active, "chat_reply", message=round_msg)
 
-                if critique.get("passed") and score >= req.target_score:
-                    final_summary = f"✨ 第 {round_idx} 輪通過驗收（{score}/100）！已自動交付最佳版本。"
-                    break
-                if no_improve_streak >= 2:
+            if approved_draft:
+                status = "驗收通過" if passed else "驗收需要修正"
+                final_summary = f"單圖已繪製，{status}（{score}/100）。"
+                break
+
+            if passed:
+                final_summary = f"✨ 第 {round_idx} 輪通過驗收（{score}/100）！已自動交付最佳版本。"
+                break
+            if no_improve_streak >= 2:
+                final_summary = (
+                    f"🛡 連續 {no_improve_streak} 輪未改善，驗收未通過。已停止並保留待修版第 "
+                    f"{best_ver['round_index']} 輪（{best_score}/100）。"
+                )
+                break
+            if round_idx >= active.max_rounds:
+                if req.mode == "single":
+                    advice = (
+                        "肢體結構未通過核對，建議換種子重新構圖。"
+                        if critique.get("anatomy_status") in {"uncertain", "mismatch"}
+                        else "若要修改，可選擇底片上的「以此圖微調」。"
+                    )
+                    final_summary = f"單次出圖完成，視覺驗收未通過（{score}/100）。{advice}"
+                else:
                     final_summary = (
-                        f"🛡 連續 {no_improve_streak} 輪未超越歷史最佳，已自動停止並回溯保留第 "
+                        f"已達迭代上限（{active.max_rounds} 輪），驗收未通過。保留待修版第 "
                         f"{best_ver['round_index']} 輪（{best_score}/100）。"
                     )
-                    break
-                if round_idx >= active.max_rounds:
-                    if req.mode == "single":
-                        final_summary = (
-                            f"⚡ 單次出圖完成並已完成視覺驗收（{score}/100）。"
-                            "如需多輪自動重畫修圖，可切換至「✦ 自動驗收」模式！"
-                        )
-                    else:
-                        final_summary = (
-                            f"🏁 已達迭代上限（{active.max_rounds} 輪），保留歷史最佳第 "
-                            f"{best_ver['round_index']} 輪（{best_score}/100）。"
-                        )
-                    break
+                break
 
-                active.stage = "deciding"
-                anchor = best_ver
-                cur_pos = merge_tag_lists(
-                    global_pos_prefix,
-                    str(critique.get("revised_positive_prompt") or anchor["positive_prompt"]),
-                )
-                cur_neg = merge_tag_lists(
-                    str(critique.get("revised_negative_prompt") or anchor["negative_prompt"]),
-                    DEFAULT_NEGATIVE_PROMPT,
-                    global_neg,
-                )
-                strategy = critique.get("fix_strategy") or "refine_prompt"
-                if strategy == "img2img_fix":
-                    cur_mode = "img2img"
-                    parent_ver = anchor
-                    cur_denoise = float(critique.get("recommended_denoise") or 0.45)
-                    cur_seed = -1
-                else:
-                    cur_mode = "txt2img"
-                    parent_ver = None
-                    cur_seed = -1
-
-            if active.cancel_event.is_set():
-                raise InterruptedError("任務已被使用者中止")
-
-            if (
-                not aborted_early
-                and best_ver is not None
-                and req.refiner_model.strip()
-            ):
-                base_bytes = self.store.get_image_path(sid, best_ver["filename"]).read_bytes()
-                refined_list, ref_note = self._run_phase2_refiner_batch(
-                    active,
-                    req,
-                    engine,
-                    [("定稿", best_ver, base_bytes)],
-                    global_neg=global_neg,
-                    promote_best=True,
-                )
-                if refined_list:
-                    best_ver = refined_list[0][1]
-                    final_summary += ref_note
-
-            if active.cancel_event.is_set():
-                raise InterruptedError("任務已被使用者中止")
-
-            should_hq = (
-                not aborted_early
-                and best_ver is not None
-                and (
-                    (req.refiner_model.strip() and req.hires_mode != "off")
-                    or (vision_available and req.hires_mode == "final_only")
-                )
+            active.stage = "deciding"
+            anchor = best_ver
+            cur_pos = merge_tag_lists(
+                str(critique.get("revised_positive_prompt") or anchor["positive_prompt"]),
+                global_pos_prefix,
             )
-            if should_hq:
-                best_ver, hq_note = self._promote_to_hq_final(active, req, engine, best_ver)
-                final_summary += hq_note
+            cur_neg = merge_tag_lists(
+                str(critique.get("revised_negative_prompt") or anchor["negative_prompt"]),
+                DEFAULT_NEGATIVE_PROMPT,
+                global_neg,
+            )
+            strategy = critique.get("fix_strategy") or "refine_prompt"
+            if strategy == "img2img_fix":
+                cur_mode = "img2img"
+                parent_ver = anchor
+                cur_denoise = float(critique.get("recommended_denoise") or 0.45)
+                cur_seed = -1
+            else:
+                cur_mode = "txt2img"
+                parent_ver = None
+                cur_seed = -1
 
-            if final_summary:
-                end_msg = self.store.append_message(sid, "assistant", final_summary, kind="summary")
-                self._emit(active, "chat_reply", message=end_msg)
+        if active.cancel_event.is_set():
+            raise InterruptedError("任務已被使用者中止")
 
-            self._emit(
+        if (
+            not aborted_early
+            and best_ver is not None
+            and best_ver.get("passed") is not False
+            and req.refiner_model.strip()
+        ):
+            base_bytes = self.store.get_image_path(sid, best_ver["filename"]).read_bytes()
+            refined_list, ref_note = self._run_phase2_refiner_batch(
                 active,
-                "loop_finished",
-                status="completed",
-                best_version_id=best_ver["version_id"] if best_ver else session.get("best_version_id"),
-                best_score=best_score if best_score >= 0 else None,
+                req,
+                engine,
+                [("定稿", best_ver, base_bytes)],
+                global_neg=global_neg,
+                promote_best=True,
             )
+            if refined_list:
+                best_ver = refined_list[0][1]
+                final_summary += ref_note
 
-        except InterruptedError as exc:
-            msg = self.store.append_message(sid, "assistant", f"⏹ {exc}", kind="system")
-            self._emit(active, "chat_reply", message=msg)
-            self._emit(active, "loop_finished", status="cancelled")
-        except Exception as exc:
-            err_msg = self.store.append_message(sid, "assistant", f"⚠ 執行中斷：{exc}", kind="error")
-            self._emit(active, "chat_reply", message=err_msg)
-            self._emit(active, "loop_finished", status="error", error=str(exc))
-        finally:
-            with self._run_lock:
-                if self._active_run is active:
-                    self._active_run = None
+        if active.cancel_event.is_set():
+            raise InterruptedError("任務已被使用者中止")
+
+        should_hq = (
+            not aborted_early
+            and best_ver is not None
+            and best_ver.get("passed") is not False
+            and (
+                (req.refiner_model.strip() and req.hires_mode != "off")
+                or (vision_available and req.hires_mode == "final_only")
+            )
+        )
+        if should_hq:
+            best_ver, hq_note = self._promote_to_hq_final(active, req, engine, best_ver)
+            final_summary += hq_note
+
+        if approved_draft and active.cancel_event.is_set():
+            raise InterruptedError("單圖任務已中止")
+
+        if final_summary:
+            meta = {"version_id": best_ver["version_id"], "score": best_score if best_score >= 0 else None} if approved_draft and best_ver else None
+            end_msg = self.store.append_message(sid, "assistant", final_summary, kind="summary", meta=meta)
+            self._emit(active, "chat_reply", message=end_msg)
+
+        if approved_draft:
+            completed = self.store.update_storyboard_render(
+                sid, active.storyboard_draft_id, scene_no=1, version_id=best_ver["version_id"], status="completed"
+            )
+            if completed is not None:
+                self._emit(active, "storyboard_preview", draft=completed)
+
+        self._emit(
+            active,
+            "loop_finished",
+            status="completed",
+            best_version_id=best_ver["version_id"] if best_ver else session.get("best_version_id"),
+            best_score=best_score if best_score >= 0 else None,
+        )
 
     def _critique_progress_cb(
         self,
@@ -1579,6 +1801,100 @@ class AtelierOrchestrator:
 
         return _cb
 
+    def _save_image_mode_draft(
+        self,
+        active: ActiveRun,
+        req: RunRequest,
+        plan: dict[str, Any],
+        positive_prompt: str,
+        negative_prompt: str,
+        *,
+        output_mode: str,
+        trending_tags: list[str],
+    ) -> None:
+        """Persist an editable single-image or tournament plan until explicit approval."""
+        draft = {
+            "draft_id": f"board_{uuid.uuid4().hex[:12]}",
+            "title": f"{('單圖' if output_mode == 'single' else '2×2 選秀')}：{req.message[:48]}",
+            "status": "pending",
+            "mode": "supervised",
+            "output_mode": output_mode,
+            "auto_review": bool(req.auto_review),
+            "revision": 1,
+            "requested_count": 1,
+            "diagnostic": "",
+            "cast": [],
+            "scenes": [{
+                "scene_no": 1,
+                "title": "共用提示詞",
+                "caption_zh": req.message,
+                "character_beat": "",
+                "positive_prompt": positive_prompt,
+                "negative_prompt": negative_prompt,
+                "placements": [],
+                "crowd": "",
+            }],
+            "director_plan": {
+                "intent_summary": plan.get("intent_summary", ""),
+                "positive_prompt": positive_prompt,
+                "negative_prompt": negative_prompt,
+                "checklist": list(plan.get("checklist") or []),
+                "mode": plan.get("mode", "txt2img"),
+                "denoise": plan.get("denoise", 0.55),
+                "auto_settings": plan.get("auto_settings"),
+                "council": plan.get("council") or [],
+                "council_decision": plan.get("council_decision", ""),
+                "council_diagnostic": plan.get("council_diagnostic", ""),
+                "trending_tags": trending_tags,
+            },
+        }
+        settings = asdict(replace(req, storyboard_plan=None))
+        self.store.save_storyboard(req.session_id, draft, settings)
+        self._emit(active, "storyboard_preview", draft=draft)
+        self._emit(active, "loop_finished", status="awaiting_storyboard_approval")
+
+    def _render_approved_image_mode(
+        self,
+        active: ActiveRun,
+        req: RunRequest,
+        session: dict[str, Any],
+        output_mode: str,
+    ) -> None:
+        draft = req.storyboard_plan
+        assert draft is not None
+        scene = draft["scenes"][0]
+        plan = draft.get("director_plan") or {}
+        req = replace(req, mode=output_mode)
+        if output_mode == "tournament":
+            self._run_tournament(
+                active, req, session, self.engines[req.engine_id],
+                scene["positive_prompt"], scene["negative_prompt"],
+                checklist=list(plan.get("checklist") or []),
+                draft_id=draft["draft_id"],
+                review_intent=scene["positive_prompt"] if scene["positive_prompt"] != plan.get("positive_prompt") else req.message,
+            )
+            return
+
+        sid = req.session_id
+        engine = self.engines[req.engine_id]
+        base_ver = next(
+            (v for v in session.get("versions", []) if v.get("version_id") == req.base_version_id), None
+        ) if req.base_version_id else None
+        if base_ver is None and session.get("best_version_id"):
+            candidate = self.store.get_best_version(sid)
+            if candidate and candidate.get("mode") not in {"storyboard_sheet", "contact_sheet"}:
+                base_ver = candidate
+        self._run_image_loop(
+            active, req, session, engine, plan,
+            pos=scene["positive_prompt"],
+            neg=scene["negative_prompt"],
+            effective_message=req.message,
+            global_neg="",
+            global_pos_prefix="",
+            base_ver=base_ver,
+            vision_available=bool(req.auto_review and self.llm.status().get("vision_enabled")),
+        )
+
     def _run_tournament(
         self,
         active: ActiveRun,
@@ -1591,9 +1907,13 @@ class AtelierOrchestrator:
         global_pos_prefix: str = "",
         global_neg: str = "",
         checklist: list[str] | None = None,
+        draft_id: str | None = None,
+        review_intent: str | None = None,
     ) -> None:
         sid = req.session_id
         labels = ["A", "B", "C", "D"]
+        required_checks = visual_brief_checks(pos, req.message if review_intent is None else review_intent)
+        night_scene = has_night_tag(pos)
         candidates: list[tuple[str, dict[str, Any], bytes]] = []
 
         for idx, lbl in enumerate(labels, start=1):
@@ -1624,11 +1944,12 @@ class AtelierOrchestrator:
                 model_name=res.model,
                 seed=res.seed,
                 mode="tournament_candidate",
-                pos=pos,
-                neg=neg,
+                pos=gen_req.positive_prompt,
+                neg=gen_req.negative_prompt,
                 is_best=(idx == 1),
                 scene_title=f"候選 {lbl}",
                 prefix=f"cand_{lbl}",
+                generation=res.metadata.get("generation"),
             )
             candidates.append((lbl, ver, raw_bytes))
 
@@ -1652,7 +1973,7 @@ class AtelierOrchestrator:
             prefix="sheet",
         )
 
-        vision_on = bool(self.llm.status().get("vision_enabled"))
+        vision_on = bool(req.auto_review and self.llm.status().get("vision_enabled"))
         winner_lbl = "A"
         winner_ver = candidates[0][1]
         winner_bytes = candidates[0][2]
@@ -1714,6 +2035,7 @@ class AtelierOrchestrator:
                 round_index=1,
                 target_score=req.target_score,
                 use_expert_council=bool(req.use_expert_council),
+                **({"required_checks": required_checks} if required_checks else {}),
                 on_progress=self._critique_progress_cb(
                     active, round_idx=4, max_rounds=4, prefix=f"③ 冠軍 {winner_lbl} 驗收中"
                 ),
@@ -1727,7 +2049,7 @@ class AtelierOrchestrator:
                 "critique_ready",
                 version_id=winner_ver["version_id"],
                 critique=last_crit,
-                promoted=True,
+                promoted=last_crit.get("passed") is True,
                 best_version_id=winner_ver["version_id"],
                 best_score=best_score,
                 decision_note=f"選秀冠軍 {winner_lbl} 驗收 {best_score}/100",
@@ -1741,8 +2063,10 @@ class AtelierOrchestrator:
                     "version_id": winner_ver["version_id"],
                     "score": best_score,
                     "passed": last_crit.get("passed"),
-                    "promoted": True,
+                    "promoted": last_crit.get("passed") is True,
                     "council": last_crit.get("council") or [],
+                    "council_decision": last_crit.get("council_decision", ""),
+                    "council_diagnostic": last_crit.get("council_diagnostic", ""),
                 },
             )
             self._emit(active, "chat_reply", message=win_msg)
@@ -1759,8 +2083,8 @@ class AtelierOrchestrator:
                         raise RuntimeError(ram_msg)
 
                     cur_pos = merge_tag_lists(
-                        global_pos_prefix,
                         str(last_crit.get("revised_positive_prompt") or winner_ver["positive_prompt"]),
+                        global_pos_prefix,
                     )
                     cur_neg = merge_tag_lists(
                         str(last_crit.get("revised_negative_prompt") or winner_ver["negative_prompt"]),
@@ -1790,6 +2114,7 @@ class AtelierOrchestrator:
                         init_bytes=winner_bytes if use_img2img else None,
                         denoise=cur_denoise,
                         fast_draft=False,
+                        keep_night=night_scene,
                     )
                     p_res = self._generate_with_progress(active, engine, gen_req)
                     p_ver, p_bytes = self._save_version(
@@ -1801,8 +2126,8 @@ class AtelierOrchestrator:
                         model_name=p_res.model,
                         seed=p_res.seed,
                         mode="tournament_polish",
-                        pos=cur_pos,
-                        neg=cur_neg,
+                        pos=gen_req.positive_prompt,
+                        neg=gen_req.negative_prompt,
                         parent_id=winner_ver["version_id"] if use_img2img else None,
                         denoise=cur_denoise if use_img2img else 1.0,
                         is_best=False,
@@ -1810,6 +2135,7 @@ class AtelierOrchestrator:
                         prefix=f"polish{polish_idx}",
                         steps_override=gen_req.steps,
                         cfg_override=gen_req.cfg_scale,
+                        generation=p_res.metadata.get("generation"),
                     )
 
                     active.stage = "critiquing"
@@ -1828,20 +2154,21 @@ class AtelierOrchestrator:
                     crit = self.llm.critique_image(
                         p_bytes,
                         user_request=req.message,
-                        positive_prompt=cur_pos,
-                        negative_prompt=cur_neg,
+                        positive_prompt=gen_req.positive_prompt,
+                        negative_prompt=gen_req.negative_prompt,
                         checklist=crit_checklist,
                         character_bible=char_bible,
                         global_negative=global_neg,
                         round_index=polish_idx + 1,
                         target_score=req.target_score,
                         use_expert_council=bool(req.use_expert_council),
+                        **({"required_checks": required_checks} if required_checks else {}),
                         on_progress=self._critique_progress_cb(
                             active, round_idx=4, max_rounds=4, prefix=f"③ 冠軍精修 R{polish_idx} 驗收中"
                         ),
                     )
                     score = int(crit.get("overall_score", 0))
-                    promoted = score > best_score
+                    promoted = (crit.get("passed") is True, score) > (winner_ver.get("passed") is True, best_score)
                     if promoted:
                         best_score = score
                         winner_bytes = p_bytes
@@ -1849,7 +2176,7 @@ class AtelierOrchestrator:
                             sid, p_ver["version_id"], crit, promote_to_best=True
                         )
                         no_improve_streak = 0
-                        note = f"刷新冠軍紀錄（{score}/100）★"
+                        note = f"刷新冠軍紀錄（{score}/100）★" if crit.get("passed") else "保留待修版，驗收未通過"
                         self._emit(active, "best_changed", version_id=winner_ver["version_id"])
                     else:
                         self.store.update_version_critique(
@@ -1864,7 +2191,7 @@ class AtelierOrchestrator:
                         "critique_ready",
                         version_id=p_ver["version_id"],
                         critique=crit,
-                        promoted=promoted,
+                        promoted=promoted and crit.get("passed") is True,
                         best_version_id=winner_ver["version_id"],
                         best_score=best_score,
                         decision_note=note,
@@ -1878,8 +2205,10 @@ class AtelierOrchestrator:
                             "version_id": p_ver["version_id"],
                             "score": score,
                             "passed": crit.get("passed"),
-                            "promoted": promoted,
+                            "promoted": promoted and crit.get("passed") is True,
                             "council": crit.get("council") or [],
+                            "council_decision": crit.get("council_decision", ""),
+                            "council_diagnostic": crit.get("council_diagnostic", ""),
                         },
                     )
                     self._emit(active, "chat_reply", message=p_msg)
@@ -1894,7 +2223,7 @@ class AtelierOrchestrator:
             raise InterruptedError("選秀任務已中止")
 
         ref_note = ""
-        if req.refiner_model.strip():
+        if req.refiner_model.strip() and req.auto_review and winner_ver.get("passed") is not False:
             refined_list, ref_note = self._run_phase2_refiner_batch(
                 active,
                 req,
@@ -1915,18 +2244,33 @@ class AtelierOrchestrator:
             if vision_on and best_score >= 0
             else f"🏆 2×2 選秀結果：選出 **候選 {winner_lbl}**！\n{reason}"
         )
+        if winner_ver.get("passed") is False:
+            summary = f"選秀暫留候選 {winner_lbl}，驗收未通過（{best_score}/100）。請先修正再定稿。"
         if ref_note:
             summary += ref_note
-        if req.hires_mode != "off":
+        if req.hires_mode != "off" and req.auto_review:
             winner_ver, hq_note = self._promote_to_hq_final(active, req, engine, winner_ver)
             summary += hq_note
+
+        if not req.auto_review:
+            summary = (
+                f"🗳 2×2 選秀已完成；暫以候選 {winner_lbl} 作為預覽封面，尚未自動評選。"
+                "請從底片選出你要保留的版本。"
+            )
+        if draft_id:
+            completed_draft = self.store.update_storyboard_render(
+                sid, draft_id, scene_no=1, version_id=winner_ver["version_id"], status="completed"
+            )
+            if completed_draft is not None:
+                self._emit(active, "storyboard_preview", draft=completed_draft)
 
         end_msg = self.store.append_message(
             sid,
             "assistant",
             summary,
             kind="summary",
-            meta={"version_id": winner_ver["version_id"], "promoted": True, "sheet_version_id": sheet_ver["version_id"]},
+            meta={"version_id": winner_ver["version_id"], "promoted": winner_ver.get("passed") is True,
+                  "passed": winner_ver.get("passed"), "sheet_version_id": sheet_ver["version_id"]},
         )
         self._emit(active, "chat_reply", message=end_msg)
         self._emit(active, "loop_finished", status="completed", best_version_id=winner_ver["version_id"])
@@ -1960,56 +2304,195 @@ class AtelierOrchestrator:
             req.message,
             scene_count=req.scene_count,
             character_bible=session.get("character_bible", ""),
+            character_personality=session.get("character_personality", ""),
             global_negative=global_neg,
             global_positive_prefix=global_pos_prefix,
             trending_tags=trending_tags,
             use_expert_council=use_council,
             on_progress=_on_sb_tokens,
+            **({"user_reference_image_b64": req.reference_image_b64} if req.reference_image_b64 else {}),
         )
         if active.cancel_event.is_set():
             raise InterruptedError("連環分鏡任務已中止")
-        latest_session = self.store.get_session(sid)
-        existing_bible = (latest_session.get("character_bible") or "").strip()
-        effective_bible = existing_bible or str(sb.get("character_anchor") or "").strip()
-        if effective_bible and not existing_bible:
-            self.store.update_character_bible(sid, effective_bible)
+        cast = normalize_storyboard_cast(sb.get("cast") or [])
+        has_crowd = any(scene.get("crowd") for scene in sb["scenes"])
+        effective_bible = ""
+        if not cast and not has_crowd:
+            effective_bible = self.store.set_character_bible_if_empty(
+                sid, str(sb.get("character_anchor") or "").strip()
+            )
+        if effective_bible and effective_bible != session.get("character_bible", ""):
             self._emit(active, "character_updated", character_bible=effective_bible)
 
+        scenes = []
+        for scene in sb["scenes"]:
+            scene = dict(scene)
+            scene["placements"] = normalize_scene_placements(scene.get("placements") or [], cast)
+            scene["crowd"] = str(scene.get("crowd") or "").strip()
+            anchor = effective_bible if not scene["crowd"] else ""
+            scene["positive_prompt"] = merge_tag_lists(anchor, scene["positive_prompt"], global_pos_prefix)
+            scene["negative_prompt"] = merge_tag_lists(scene["negative_prompt"], DEFAULT_NEGATIVE_PROMPT, global_neg)
+            if requests_night(f"{scene['title']} {scene.get('caption_zh', '')}") or has_night_tag(scene["positive_prompt"]):
+                scene["positive_prompt"], scene["negative_prompt"] = apply_night_lighting(
+                    scene["positive_prompt"], scene["negative_prompt"]
+                )
+            if (req.supervision or req.storyboard_mode) == "supervised":
+                scene["positive_prompt"], scene["negative_prompt"] = resolve_prompt_conflicts(
+                    scene["positive_prompt"], scene["negative_prompt"]
+                )
+            scenes.append(scene)
+        total = len(scenes)
+        requested_count = max(2, min(MAX_STORYBOARD_SCENES, int(req.scene_count)))
+        diagnostic = sb.get("diagnostic") or ""
+        if total < requested_count and not diagnostic:
+            diagnostic = f"導演只完成了 {total}/{requested_count} 幕企劃。"
+        story_beats = [
+            {"scene_no": scene["scene_no"], "title": scene["title"], "character_beat": scene["character_beat"]}
+            for scene in scenes
+            if scene.get("character_beat")
+        ]
+        plan_reply = f"📖 《{sb['story_title']}》\n{sb['reply']}"
+        if diagnostic:
+            plan_reply += f"\n{diagnostic}"
         plan_msg = self.store.append_message(
             sid,
             "assistant",
-            f"📖 《{sb['story_title']}》\n{sb['reply']}",
+            plan_reply,
             kind="director_plan",
             meta={
-                "positive_prompt": sb["scenes"][0]["positive_prompt"],
-                "checklist": [f"第{s['scene_no']}幕：{s['title']}" for s in sb["scenes"]],
+                "positive_prompt": scenes[0]["positive_prompt"],
+                "negative_prompt": scenes[0]["negative_prompt"],
+                "checklist": [f"第{s['scene_no']}幕：{s['title']}" for s in scenes],
                 "trending_tags": trending_tags,
                 "council": sb.get("council") or [],
+                "council_decision": sb.get("council_decision", ""),
+                "council_diagnostic": sb.get("council_diagnostic", ""),
                 "character_anchor": effective_bible,
+                "story_beats": story_beats,
             },
         )
         self._emit(active, "chat_reply", message=plan_msg)
 
+        supervision = req.supervision or req.storyboard_mode
+        needs_approval = supervision == "supervised"
+        draft = {
+            "draft_id": f"board_{uuid.uuid4().hex[:12]}",
+            "title": sb["story_title"],
+            "status": "pending" if needs_approval else "rendering",
+            "mode": supervision or "unattended",
+            "output_mode": "storyboard",
+            "auto_review": bool(req.auto_review),
+            "revision": 1,
+            "requested_count": requested_count,
+            "diagnostic": diagnostic,
+            "cast": cast,
+            "scenes": scenes,
+        }
+        settings = asdict(replace(req, reference_image_b64=None, storyboard_plan=None))
+        self.store.save_storyboard(sid, draft, settings)
+        if needs_approval:
+            self._emit(active, "storyboard_preview", draft=draft)
+            self._emit(active, "loop_finished", status="awaiting_storyboard_approval")
+            return
+
+        active.storyboard_draft_id = draft["draft_id"]
+        self._emit(active, "storyboard_preview", draft=draft)
+        self._render_storyboard(
+            active, replace(req, storyboard_plan=draft), engine,
+            global_pos_prefix=global_pos_prefix, global_neg=global_neg, char_bible=effective_bible,
+        )
+
+    def _return_storyboard_to_pending(self, active: ActiveRun, error: str) -> None:
+        if active.storyboard_draft_id is not None:
+            draft = self.store.update_storyboard_render(
+                active.session_id, active.storyboard_draft_id, status="pending", error=error
+            )
+            if draft is not None:
+                self._emit(active, "storyboard_preview", draft=draft)
+
+    def _render_storyboard(
+        self,
+        active: ActiveRun,
+        req: RunRequest,
+        engine: ImageEngine,
+        *,
+        global_pos_prefix: str = "",
+        global_neg: str = "",
+        char_bible: str = "",
+    ) -> None:
+        draft = req.storyboard_plan
+        assert draft is not None
+        sid = req.session_id
+        scenes = draft["scenes"]
+        cast = draft["cast"]
+        total = len(scenes)
+        requested_count = draft["requested_count"]
+        diagnostic = draft["diagnostic"]
+        supervised = draft["mode"] == "supervised"
+
         if not engine.check_health().online:
             raise RuntimeError(f"{engine.display_name} 目前離線，請先啟動繪圖引擎後再試！")
 
-        vision_on = bool(self.llm.status().get("vision_enabled"))
-        max_per_scene = max(1, min(MAX_ITERATIONS_CAP, int(req.max_iterations))) if vision_on else 1
-        char_bible = effective_bible
+        vision_on = bool(req.auto_review and self.llm.status().get("vision_enabled"))
+        max_per_scene = max(1, min(MAX_ITERATIONS_CAP, int(req.max_iterations))) if vision_on and not supervised else 1
+        cast_by_id = {character["id"]: character for character in cast}
+        has_regions = any(scene["placements"] for scene in scenes)
+        # The standalone Phase 2 changes checkpoints via img2img and cannot preserve the region script.
+        if has_regions and req.refiner_model.strip():
+            notice = "角色分區優先，這份分鏡使用原模型完成。"
+            msg = self.store.append_message(sid, "assistant", notice, kind="system")
+            self._emit(active, "chat_reply", message=msg)
+        scene_versions = {
+            item["version_id"]: item for item in self.store.get_session(sid).get("versions", [])
+            if item.get("mode") == "storyboard_panel"
+        }
+
+        # A continued draft with missing placements must never quietly drop named conditioning.
+        missing = [
+            str(scene["scene_no"]) for scene in scenes
+            if cast and not scene["placements"]
+            and not scene.get("cast_absent", bool(scene.get("crowd")))
+            and scene.get("rendered_version_id") not in scene_versions
+        ]
+        if missing:
+            raise ValueError(f"第 {'、'.join(missing)} 幕缺少具名角色的站位。請補上角色，或將這些幕標記為沒有具名角色。")
 
         panels: list[tuple[str, dict[str, Any], bytes]] = []
-        total = len(sb["scenes"])
-        for sc in sb["scenes"]:
+        unreviewed: list[str] = []
+        unmatched: list[str] = []
+        for sc in scenes:
             idx = sc["scene_no"]
             active.current_round = idx
-            cur_pos = merge_tag_lists(global_pos_prefix, char_bible, sc["positive_prompt"])
-            cur_neg = merge_tag_lists(sc["negative_prompt"], DEFAULT_NEGATIVE_PROMPT, global_neg)
+            completed = scene_versions.get(sc.get("rendered_version_id"))
+            if completed:
+                try:
+                    previous = self.store.get_image_path(sid, completed["filename"]).read_bytes()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if completed.get("passed") is False:
+                        unmatched.append(str(idx))
+                    panels.append((f"{idx}. {sc['title']}", completed, previous))
+                    continue
+            placements = sc["placements"]
+            if cast and not placements and not sc.get("cast_absent", bool(sc.get("crowd"))):
+                raise ValueError(f"第 {idx} 幕需要補上角色站位才能重畫。")
+            cur_pos = sc["positive_prompt"]
+            if sc["crowd"]:
+                cur_pos = f"{cur_pos}, {sc['crowd']}"
+            cur_neg = sc["negative_prompt"]
+            provenance = {
+                "draft_id": draft["draft_id"], "revision": draft["revision"], "scene_no": idx,
+                "cast": [cast_by_id[item["character_id"]] for item in placements],
+                "placements": placements, "crowd": sc["crowd"],
+            }
             cur_mode = "txt2img"
             cur_denoise = 0.45
             parent_ver: dict[str, Any] | None = None
             scene_best_ver: dict[str, Any] | None = None
             scene_best_bytes = b""
             scene_best_score = -1
+            scene_best_rank: tuple[bool, bool, int, int, int] | None = None
             no_improve_streak = 0
 
             scene_checklist = [
@@ -2017,7 +2500,32 @@ class AtelierOrchestrator:
                 sc.get("caption_zh") or sc["title"],
                 "角色外貌一致且手部臉部無崩壞",
             ]
-            scene_req_text = f"{req.message}（第 {idx} 幕【{sc['title']}】：{sc.get('caption_zh', '')}）"
+            night_scene = has_night_tag(sc["positive_prompt"])
+            scene_detail = sc["positive_prompt"] if supervised else f"{sc['title']} {sc.get('caption_zh', '')} {sc['positive_prompt']}"
+            # A two-person scene can put all subject tags in its regional prompts.
+            pair_actions = ""
+            if len(placements) == 2:
+                pair_actions = "雙人主角動作 " + "、".join(item["action"] for item in placements)
+                scene_detail += f" {pair_actions}"
+            required_checks = visual_brief_checks(sc["positive_prompt"], scene_detail)
+            for ordinal, item in enumerate(placements):
+                role = cast_by_id[item["character_id"]]
+                wardrobe = item.get("wardrobe") or role.get("default_wardrobe") or "依畫面可見部位判斷"
+                required_checks.extend([
+                    {"id": f"identity_{ordinal}", "description": f"{item['position']} 的 {role['name']}，外觀（含年齡與體態）{role['appearance']}"},
+                    {"id": f"action_{ordinal}", "description": f"{role['name']} 的本幕動作 {item['action']}，服裝狀態 {wardrobe}"},
+                ])
+            expected_checks = {check["id"] for check in required_checks}
+            if sc["crowd"]:
+                scene_checklist.append(f"背景群眾：{sc['crowd']}")
+            scene_req_text = (
+                f"全篇背景：{req.message}\n"
+                f"只驗收第 {idx} 幕【{sc['title']}】：{sc.get('caption_zh', '')}"
+            )
+            if sc.get("character_beat"):
+                scene_req_text += f"\n本幕人物反應：{sc['character_beat']}"
+            if pair_actions:
+                scene_req_text += f"\n{pair_actions}"
 
             for attempt in range(1, max_per_scene + 1):
                 if active.cancel_event.is_set():
@@ -2033,26 +2541,31 @@ class AtelierOrchestrator:
                     "stage_changed",
                     stage="generating",
                     round=idx,
-                    max_rounds=total,
-                    label=f"② 繪製分鏡 {idx}/{total}：{sc['title']}{attempt_suffix}…",
+                    max_rounds=requested_count,
+                    label=f"② 繪製分鏡 {idx}/{requested_count}：{sc['title']}{attempt_suffix}…",
                 )
-                use_hr = (
-                    (not bool(req.refiner_model.strip()))
-                    and cur_mode == "txt2img"
-                    and req.hires_mode == "always"
+                use_hr = cur_mode == "txt2img" and req.hires_mode == "always" and (
+                    has_regions or supervised or not req.refiner_model.strip()
                 )
                 gen_req = self._build_gen_request(
                     req,
                     pos=cur_pos,
                     neg=cur_neg,
                     mode=cur_mode,
-                    seed=-1,
+                    seed=req.seed if attempt == 1 else -1,
                     init_bytes=scene_best_bytes if (cur_mode == "img2img" and parent_ver is not None) else None,
                     denoise=cur_denoise,
                     fast_draft=False,
                     enable_hr=use_hr,
                     auto_settings=sc.get("auto_settings"),
+                    scene_cast=cast,
+                    scene_placements=placements,
+                    keep_night=night_scene and not supervised,
                 )
+                if supervised:
+                    gen_req = replace(gen_req, positive_prompt=cur_pos, negative_prompt=cur_neg)
+                if placements:
+                    gen_req = replace(gen_req, use_adetailer=False)
                 res = self._generate_with_progress(active, engine, gen_req)
 
                 ver, raw_bytes = self._save_version(
@@ -2064,8 +2577,8 @@ class AtelierOrchestrator:
                     model_name=res.model,
                     seed=res.seed,
                     mode="storyboard_panel",
-                    pos=cur_pos,
-                    neg=cur_neg,
+                    pos=gen_req.positive_prompt,
+                    neg=gen_req.negative_prompt,
                     parent_id=parent_ver["version_id"] if parent_ver else None,
                     denoise=cur_denoise if cur_mode == "img2img" else 1.0,
                     is_best=(idx == 1 and attempt == 1 and not vision_on),
@@ -2073,11 +2586,15 @@ class AtelierOrchestrator:
                     prefix=f"scene{idx}_a{attempt}",
                     steps_override=gen_req.steps,
                     cfg_override=gen_req.cfg_scale,
+                    storyboard=provenance,
+                    generation=res.metadata.get("generation"),
                 )
 
                 if not vision_on:
                     scene_best_ver = ver
                     scene_best_bytes = raw_bytes
+                    if required_checks or not req.auto_review:
+                        unreviewed.append(str(idx))
                     break
 
                 active.stage = "critiquing"
@@ -2086,45 +2603,92 @@ class AtelierOrchestrator:
                     "stage_changed",
                     stage="critiquing",
                     round=idx,
-                    max_rounds=total,
+                    max_rounds=requested_count,
                     label=(
-                        f"③ 分鏡 {idx}/{total} 第 {attempt} 輪：動態專家團驗收開會中…"
+                        f"③ 分鏡 {idx}/{requested_count} 第 {attempt} 輪：動態專家團驗收開會中…"
                         if req.use_expert_council
-                        else f"③ 分鏡 {idx}/{total} 第 {attempt} 輪：Gemma Vision 自動驗收中…"
+                        else f"③ 分鏡 {idx}/{requested_count} 第 {attempt} 輪：Gemma Vision 自動驗收中…"
                     ),
                 )
-                critique = self.llm.critique_image(
-                    raw_bytes,
-                    user_request=scene_req_text,
-                    positive_prompt=cur_pos,
-                    negative_prompt=cur_neg,
-                    checklist=scene_checklist,
-                    character_bible=char_bible,
-                    global_negative=global_neg,
-                    round_index=attempt,
-                    target_score=req.target_score,
-                    use_expert_council=bool(req.use_expert_council),
-                    on_progress=self._critique_progress_cb(
-                        active, round_idx=idx, max_rounds=total, prefix=f"③ 分鏡 {idx}/{total} 驗收中"
-                    ),
-                )
+                try:
+                    critique = self.llm.critique_image(
+                        raw_bytes,
+                        user_request=scene_req_text,
+                        positive_prompt=gen_req.positive_prompt,
+                        negative_prompt=gen_req.negative_prompt,
+                        checklist=scene_checklist,
+                        character_bible=char_bible,
+                        global_negative=global_neg,
+                        round_index=attempt,
+                        target_score=req.target_score,
+                        use_expert_council=bool(req.use_expert_council),
+                        **({"required_checks": required_checks} if required_checks else {}),
+                        on_progress=self._critique_progress_cb(
+                            active, round_idx=idx, max_rounds=requested_count, prefix=f"③ 分鏡 {idx}/{requested_count} 驗收中"
+                        ),
+                    )
+                except (RequestException, RuntimeError, ValueError) as exc:
+                    if active.cancel_event.is_set():
+                        raise InterruptedError("連環分鏡任務已中止") from exc
+                    if scene_best_ver is None:
+                        scene_best_ver, scene_best_bytes = ver, raw_bytes
+                        unreviewed.append(str(idx))
+                    msg = self.store.append_message(
+                        sid, "assistant", f"第 {idx} 幕的視覺驗收中斷，保留本幕版本並繼續繪製。",
+                        kind="system", meta={"vision_error": str(exc), "version_id": ver["version_id"]},
+                    )
+                    self._emit(active, "chat_reply", message=msg)
+                    break
+                if active.cancel_event.is_set():
+                    raise InterruptedError("連環分鏡任務已中止")
                 score = int(critique.get("overall_score", 0))
-                promoted = scene_best_ver is None or score > scene_best_score
+                if required_checks:
+                    raw_results = critique.get("required_results")
+                    by_id = {
+                        item["id"]: item for item in raw_results
+                        if isinstance(item, dict) and isinstance(item.get("id"), str)
+                    } if isinstance(raw_results, list) else {}
+                    checks = []
+                    for check in required_checks:
+                        result = by_id.get(check["id"], {})
+                        evidence = str(result.get("evidence") or "").strip()
+                        status = result.get("status") if evidence else "uncertain"
+                        if status not in ("match", "mismatch"):
+                            status = "uncertain"
+                        checks.append({**check, "status": status, "evidence": evidence})
+                    critique["required_results"] = checks
+                    matched = sum(check["status"] == "match" for check in checks)
+                    mismatched = sum(check["status"] == "mismatch" for check in checks)
+                else:
+                    matched, mismatched = 0, 0
+                requirements_met = matched == len(expected_checks)
+                if not requirements_met:
+                    critique["visual_score"] = score
+                    score = min(score, 78)
+                    critique["overall_score"] = score
+                    critique["passed"] = False
+                accepted = critique.get("passed") is True and score >= req.target_score
+                rank = (accepted, requirements_met, matched, -mismatched, score)
+                promoted = scene_best_rank is None or rank > scene_best_rank
                 if promoted:
+                    scene_best_rank = rank
                     scene_best_score = score
                     scene_best_bytes = raw_bytes
                     scene_best_ver = self.store.update_version_critique(
                         sid, ver["version_id"], critique, promote_to_best=False
                     )
                     no_improve_streak = 0
-                    note = f"刷新本幕最佳（{score}/100）★"
+                    note = f"刷新本幕最佳（{score}/100）★" if accepted else "本幕驗收未通過，保留暫選版"
                 else:
                     self.store.update_version_critique(
                         sid, ver["version_id"], critique, promote_to_best=False
                     )
                     no_improve_streak += 1
                     active.backtracks += 1
-                    note = f"分數 {score} 未超越本幕最佳（{scene_best_score}/100），回溯保留較佳版"
+                    note = (
+                        "必要條件或分數未優於暫選版，保留較符合需求的版本"
+                        if expected_checks else f"分數 {score} 未超越本幕最佳（{scene_best_score}/100），回溯保留較佳版"
+                    )
 
                 assert scene_best_ver is not None
                 self._emit(
@@ -2132,7 +2696,7 @@ class AtelierOrchestrator:
                     "critique_ready",
                     version_id=ver["version_id"],
                     critique=critique,
-                    promoted=promoted,
+                    promoted=promoted and accepted,
                     best_version_id=scene_best_ver["version_id"],
                     best_score=scene_best_score,
                     decision_note=note,
@@ -2146,8 +2710,10 @@ class AtelierOrchestrator:
                         "version_id": ver["version_id"],
                         "score": score,
                         "passed": critique.get("passed"),
-                        "promoted": promoted,
+                        "promoted": promoted and accepted,
                         "council": critique.get("council") or [],
+                        "council_decision": critique.get("council_decision", ""),
+                        "council_diagnostic": critique.get("council_diagnostic", ""),
                     },
                 )
                 self._emit(active, "chat_reply", message=sc_crit_msg)
@@ -2158,10 +2724,13 @@ class AtelierOrchestrator:
                     break
 
                 active.stage = "deciding"
+                if placements or sc["crowd"]:
+                    # Re-roll the seed while keeping named placements and the shared setting intact.
+                    continue
                 cur_pos = merge_tag_lists(
-                    global_pos_prefix,
                     char_bible,
                     str(critique.get("revised_positive_prompt") or scene_best_ver["positive_prompt"]),
+                    global_pos_prefix,
                 )
                 cur_neg = merge_tag_lists(
                     str(critique.get("revised_negative_prompt") or scene_best_ver["negative_prompt"]),
@@ -2178,9 +2747,14 @@ class AtelierOrchestrator:
                     parent_ver = None
 
             assert scene_best_ver is not None
-            panel_label = f"{idx}. {sc['title']} ({scene_best_score})" if vision_on else f"{idx}. {sc['title']}"
+            if scene_best_rank is not None and not scene_best_rank[0]:
+                unmatched.append(str(idx))
+            panel_label = f"{idx}. {sc['title']} ({scene_best_score})" if scene_best_score >= 0 else f"{idx}. {sc['title']}"
             panels.append((panel_label, scene_best_ver, scene_best_bytes))
-            score_tag = f"（已自動驗收定稿 {scene_best_score}/100）" if vision_on else ""
+            self.store.update_storyboard_render(
+                sid, draft["draft_id"], scene_no=idx, version_id=scene_best_ver["version_id"]
+            )
+            score_tag = f"（自動驗收 {scene_best_score}/100）" if scene_best_score >= 0 else ""
             sc_msg = self.store.append_message(
                 sid,
                 "assistant",
@@ -2192,7 +2766,11 @@ class AtelierOrchestrator:
 
         if active.cancel_event.is_set():
             raise InterruptedError("連環分鏡任務已中止")
-        if req.refiner_model.strip() and panels:
+        if unreviewed:
+            diagnostic = f"{diagnostic} 第 {'、'.join(unreviewed)} 幕已出圖，視覺驗收尚未完成。".strip()
+        if unmatched:
+            diagnostic = f"{diagnostic} 第 {'、'.join(unmatched)} 幕驗收未通過，分數未達標或必要條件不符或無法確認，已保留暫選版。".strip()
+        if req.refiner_model.strip() and not has_regions and not supervised:
             panels, _sb_ref_note = self._run_phase2_refiner_batch(
                 active,
                 req,
@@ -2217,7 +2795,7 @@ class AtelierOrchestrator:
             cell_width=cell_w,
             cell_height=cell_h,
             columns=sheet_cols,
-            header_title=f"STORYBOARD · {sb['story_title']}",
+            header_title=f"STORYBOARD · {draft['title']}",
         )
         sheet_ver, _ = self._save_version(
             active,
@@ -2231,18 +2809,38 @@ class AtelierOrchestrator:
             pos="",
             neg="",
             is_best=True,
+            passed=False if unmatched else None,
             scene_title="故事分鏡總覽",
             prefix="story_sheet",
+            storyboard={"draft_id": draft["draft_id"], "revision": draft["revision"]},
         )
+        summary = (
+            f"📖 《{draft['title']}》已保留 {total}/{requested_count} 幕和分鏡總覽。{diagnostic}"
+            if diagnostic
+            else f"📖 《{draft['title']}》全 {total} 幕拍攝殺青！已整理出連環分鏡總覽圖。"
+        )
+        if not req.auto_review:
+            summary += "本次未執行 Vision 自動驗收，請人工檢視各幕。"
         end_msg = self.store.append_message(
             sid,
             "assistant",
-            f"📖 《{sb['story_title']}》全 {total} 幕拍攝殺青！已整理出連環分鏡總覽圖。",
+            summary,
             kind="summary",
-            meta={"version_id": sheet_ver["version_id"], "promoted": True},
+            meta={"version_id": sheet_ver["version_id"], "promoted": not diagnostic, "passed": sheet_ver.get("passed")},
         )
         self._emit(active, "chat_reply", message=end_msg)
-        self._emit(active, "loop_finished", status="completed", best_version_id=sheet_ver["version_id"])
+        completed = self.store.update_storyboard_render(
+            sid, draft["draft_id"], status="completed", diagnostic=diagnostic
+        )
+        if completed is not None:
+            self._emit(active, "storyboard_preview", draft=completed)
+        self._emit(
+            active,
+            "loop_finished",
+            status="partial" if diagnostic else "completed",
+            best_version_id=sheet_ver["version_id"],
+            diagnostic=diagnostic,
+        )
 
     def _generate_with_progress(
         self,

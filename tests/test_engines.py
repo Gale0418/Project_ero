@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import unittest
 from unittest.mock import MagicMock, patch
+from requests.exceptions import ReadTimeout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -146,8 +147,14 @@ class TestEngines(unittest.TestCase):
 
     @patch("webui.engines.comfyui.requests.post")
     @patch("webui.engines.comfyui.requests.get")
-    def test_comfyui_generate_txt2img(self, mock_get: MagicMock, mock_post: MagicMock) -> None:
+    @patch("webui.engines.comfyui.time.sleep")
+    def test_comfyui_generate_txt2img_recovers_from_history_read_timeout(
+        self, mock_sleep: MagicMock, mock_get: MagicMock, mock_post: MagicMock
+    ) -> None:
+        history_calls = 0
+
         def get_side_effect(url: str, **kwargs):
+            nonlocal history_calls
             resp = MagicMock()
             resp.ok = True
             if "/object_info/" in url:
@@ -157,6 +164,9 @@ class TestEngines(unittest.TestCase):
                     }
                 }
             elif "/history/" in url:
+                history_calls += 1
+                if history_calls == 1:
+                    raise ReadTimeout("temporary ComfyUI history delay")
                 resp.json.return_value = {
                     "pid-1": {
                         "status": {"status_str": "success"},
@@ -180,6 +190,9 @@ class TestEngines(unittest.TestCase):
         self.assertEqual(res.image_bytes, b"COMFYPNG")
         self.assertEqual(res.seed, 42)
         self.assertEqual(res.model, "waiIllustriousSDXL_v170.safetensors")
+        self.assertEqual(history_calls, 2)
+        self.assertEqual(mock_post.call_count, 1)
+        mock_sleep.assert_called_once_with(0.8)
 
     @patch("webui.engines.sd_webui.requests.post")
     @patch("webui.engines.sd_webui.requests.get")

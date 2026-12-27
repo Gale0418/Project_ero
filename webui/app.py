@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 import ctypes
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 import queue
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
@@ -33,6 +33,7 @@ from .config import (
     WEBUI_PORT,
 )
 from .engines import ComfyUIEngine, SDWebUIEngine
+from .generation_info import read_png_generation
 from .llm_service import GemmaService
 from .plugin_advisor import search_recommended_plugins
 from .preferences import PreferencesStore
@@ -76,16 +77,27 @@ class LLMStartBody(BaseModel):
 class SessionCreateBody(BaseModel):
     title: str = Field(default="新繪圖工作坊", max_length=80)
     character_bible: str = Field(default="", max_length=2000)
+    character_personality: str = Field(default="", max_length=2000)
 
 
 class CharacterUpdateBody(BaseModel):
-    character_bible: str = Field(default="", max_length=2000)
+    character_bible: str | None = Field(default=None, max_length=2000)
+    character_personality: str | None = Field(default=None, max_length=2000)
     title: str | None = Field(default=None, max_length=80)
+
+
+class PromptDraftBody(BaseModel):
+    positive_prompt: str = Field(max_length=4000)
+    negative_prompt: str = Field(max_length=4000)
 
 
 class MessageBody(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
     mode: str = Field(default="auto_loop", pattern="^(auto_loop|single|chat|tournament|storyboard)$")
+    prompt_draft: PromptDraftBody | None = None
+    storyboard_mode: Literal["supervised", "unattended"] | None = None
+    supervision: Literal["supervised", "unattended"] | None = None
+    auto_review: bool = True
     engine_id: str = Field(default="sd_webui", pattern="^(sd_webui|comfyui)$")
     model: str = Field(default="", max_length=260)
     width: int = Field(default=832, ge=256, le=2048)
@@ -121,6 +133,37 @@ class MessageBody(BaseModel):
     denoise: float = Field(default=0.55, ge=0.1, le=1.0)
     refiner_model: str = Field(default="", max_length=260)
     refiner_denoise: float = Field(default=0.40, ge=0.15, le=0.65)
+
+
+class StoryboardCastBody(BaseModel):
+    id: str = Field(max_length=64)
+    name: str = Field(max_length=120)
+    appearance: str = Field(max_length=4000)
+    default_wardrobe: str = Field(default="", max_length=1000)
+
+
+class StoryboardPlacementBody(BaseModel):
+    character_id: str = Field(max_length=64)
+    position: str = Field(max_length=20)
+    action: str = Field(default="", max_length=1000)
+    wardrobe: str = Field(default="", max_length=1000)
+
+
+class StoryboardSceneBody(BaseModel):
+    scene_no: int = Field(ge=1, le=MAX_STORYBOARD_SCENES)
+    positive_prompt: str | None = Field(default=None, max_length=8000)
+    negative_prompt: str | None = Field(default=None, max_length=8000)
+    placements: list[StoryboardPlacementBody] | None = Field(default=None, max_length=6)
+    crowd: str | None = Field(default=None, max_length=2000)
+    cast_absent: bool | None = None
+
+
+class StoryboardEditBody(BaseModel):
+    revision: int = Field(ge=1)
+    cast: list[StoryboardCastBody] | None = Field(default=None, max_length=6)
+    scenes: list[StoryboardSceneBody] | None = Field(default=None, max_length=MAX_STORYBOARD_SCENES)
+    engine_id: Literal["sd_webui", "comfyui"] | None = None
+    auto_review: bool | None = None
 
 
 class UpscaleBody(BaseModel):
@@ -214,18 +257,28 @@ def create_app(
         f_res = status_pool.submit(get_resource_snapshot)
         f_llm = status_pool.submit(llm_service.status)
         f_eng = {eid: status_pool.submit(eng.check_health) for eid, eng in engine_map.items()}
+        # Apply one endpoint-wide deadline. Calling result(timeout=...) one future
+        # at a time lets slow checks add their timeouts together.
+        status_futures = [f_res, f_llm, *f_eng.values()]
+        wait(status_futures, timeout=6.0)
         try:
-            res_dict = f_res.result(timeout=6.0).to_dict()
+            if not f_res.done():
+                raise TimeoutError("resource check timed out")
+            res_dict = f_res.result().to_dict()
         except Exception:
             res_dict = {}
         try:
-            llm_dict = f_llm.result(timeout=6.0)
+            if not f_llm.done():
+                raise TimeoutError("LLM status check timed out")
+            llm_dict = f_llm.result()
         except Exception as exc:
             llm_dict = {"online": False, "loading": False, "vision_enabled": False, "last_error": str(exc)}
         eng_dicts: dict[str, Any] = {}
         for eid, fut in f_eng.items():
             try:
-                eng_dicts[eid] = fut.result(timeout=6.0).to_dict()
+                if not fut.done():
+                    raise TimeoutError("engine health check timed out")
+                eng_dicts[eid] = fut.result().to_dict()
             except Exception as exc:
                 eng_dicts[eid] = {"engine_id": eid, "online": False, "error": str(exc)}
         return {
@@ -385,12 +438,16 @@ def create_app(
 
     @app.post("/api/sessions")
     def api_create_session(body: SessionCreateBody) -> dict[str, Any]:
-        return session_store.create_session(title=body.title, character_bible=body.character_bible)
+        return session_store.create_session(
+            title=body.title,
+            character_bible=body.character_bible,
+            character_personality=body.character_personality,
+        )
 
     @app.get("/api/sessions/{session_id}")
     def api_get_session(session_id: str) -> dict[str, Any]:
         try:
-            return session_store.get_session(session_id)
+            return orchestrator.get_session(session_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -412,7 +469,10 @@ def create_app(
     def api_update_character(session_id: str, body: CharacterUpdateBody) -> dict[str, Any]:
         try:
             return session_store.update_character_bible(
-                session_id, body.character_bible, title=body.title
+                session_id,
+                body.character_bible,
+                title=body.title,
+                character_personality=body.character_personality,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -421,6 +481,9 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/message")
     def api_send_message(session_id: str, body: MessageBody) -> dict[str, Any]:
+        draft = body.prompt_draft
+        if draft is not None and body.mode != "chat":
+            raise HTTPException(status_code=400, detail="提示詞草稿討論請使用聊天模式。")
         ref_b64 = body.reference_image_b64
         if ref_b64 and "," in ref_b64 and ref_b64.startswith("data:"):
             ref_b64 = ref_b64.split(",", 1)[1]
@@ -429,6 +492,10 @@ def create_app(
             session_id=session_id,
             message=body.message,
             mode=body.mode,
+            storyboard_mode=body.storyboard_mode if body.mode == "storyboard" else None,
+            supervision=body.supervision,
+            auto_review=body.auto_review,
+            prompt_draft=draft.model_dump() if draft is not None else None,
             engine_id=body.engine_id,
             model=body.model,
             width=body.width,
@@ -474,6 +541,37 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.patch("/api/sessions/{session_id}/prompt-draft")
+    def api_update_prompt_draft(session_id: str, body: PromptDraftBody) -> dict[str, Any]:
+        try:
+            return session_store.update_prompt_draft(session_id, **body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    def edit_storyboard(
+        session_id: str, draft_id: str, body: StoryboardEditBody, *, approve: bool
+    ) -> dict[str, Any]:
+        try:
+            return orchestrator.edit_storyboard(
+                session_id, draft_id, body.model_dump(exclude_none=True), approve=approve
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.patch("/api/sessions/{session_id}/storyboard/{draft_id}")
+    def api_edit_storyboard(session_id: str, draft_id: str, body: StoryboardEditBody) -> dict[str, Any]:
+        return edit_storyboard(session_id, draft_id, body, approve=False)
+
+    @app.post("/api/sessions/{session_id}/storyboard/{draft_id}/approve")
+    def api_approve_storyboard(session_id: str, draft_id: str, body: StoryboardEditBody) -> dict[str, Any]:
+        return edit_storyboard(session_id, draft_id, body, approve=True)
 
     @app.post("/api/runs/{run_id}/cancel")
     def api_cancel_run(run_id: str) -> dict[str, Any]:
@@ -526,6 +624,22 @@ def create_app(
                 media_type="image/png",
                 headers={"Cache-Control": "private, max-age=86400, immutable"},
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/versions/{version_id}/generation")
+    def api_get_version_generation(session_id: str, version_id: str) -> dict[str, Any] | None:
+        try:
+            session = session_store.get_session(session_id)
+            version = next((item for item in session["versions"] if item["version_id"] == version_id), None)
+            if version is None:
+                raise FileNotFoundError("找不到指定底片。")
+            if version.get("generation"):
+                return version["generation"]
+            path = session_store.get_image_path(session_id, version["filename"])
+            return read_png_generation(path, version)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except FileNotFoundError as exc:

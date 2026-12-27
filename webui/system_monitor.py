@@ -7,6 +7,7 @@ import ctypes
 from dataclasses import dataclass
 import os
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -80,6 +81,7 @@ def _parse_float_opt(val: str | None) -> float | None:
 
 _gpu_cache: tuple[float, dict[str, Any]] = (0.0, {})
 _GPU_CACHE_TTL_SEC = 2.5
+_gpu_cache_lock = threading.Lock()
 
 
 def read_system_ram() -> tuple[float, float, float]:
@@ -101,55 +103,56 @@ def read_system_ram() -> tuple[float, float, float]:
 def read_nvidia_gpu(force: bool = False) -> dict[str, Any]:
     """Query nvidia-smi for VRAM, utilization, temperature, power & fan with short TTL cache."""
     global _gpu_cache
-    now = time.monotonic()
-    if not force and _gpu_cache[1] and (now - _gpu_cache[0]) < _GPU_CACHE_TTL_SEC:
-        return dict(_gpu_cache[1])
+    with _gpu_cache_lock:
+        now = time.monotonic()
+        if not force and _gpu_cache[1] and (now - _gpu_cache[0]) < _GPU_CACHE_TTL_SEC:
+            return dict(_gpu_cache[1])
 
-    result: dict[str, Any] = {
-        "gpu_name": None,
-        "vram_used_mb": None,
-        "vram_total_mb": None,
-        "gpu_util_pct": None,
-        "gpu_temp_c": None,
-        "gpu_power_w": None,
-        "gpu_power_limit_w": None,
-        "gpu_fan_pct": None,
-    }
-    try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            line = proc.stdout.strip().splitlines()[0]
-            parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 4:
-                result["gpu_name"] = parts[0] or None
-                result["vram_used_mb"] = _parse_int_opt(parts[1])
-                result["vram_total_mb"] = _parse_int_opt(parts[2])
-                result["gpu_util_pct"] = _parse_int_opt(parts[3])
-            if len(parts) >= 5:
-                result["gpu_temp_c"] = _parse_int_opt(parts[4])
-            if len(parts) >= 6:
-                result["gpu_power_w"] = _parse_float_opt(parts[5])
-            if len(parts) >= 7:
-                result["gpu_power_limit_w"] = _parse_float_opt(parts[6])
-            if len(parts) >= 8:
-                result["gpu_fan_pct"] = _parse_int_opt(parts[7])
-    except Exception:
-        pass
+        result: dict[str, Any] = {
+            "gpu_name": None,
+            "vram_used_mb": None,
+            "vram_total_mb": None,
+            "gpu_util_pct": None,
+            "gpu_temp_c": None,
+            "gpu_power_w": None,
+            "gpu_power_limit_w": None,
+            "gpu_fan_pct": None,
+        }
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,fan.speed",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                line = proc.stdout.strip().splitlines()[0]
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 4:
+                    result["gpu_name"] = parts[0] or None
+                    result["vram_used_mb"] = _parse_int_opt(parts[1])
+                    result["vram_total_mb"] = _parse_int_opt(parts[2])
+                    result["gpu_util_pct"] = _parse_int_opt(parts[3])
+                if len(parts) >= 5:
+                    result["gpu_temp_c"] = _parse_int_opt(parts[4])
+                if len(parts) >= 6:
+                    result["gpu_power_w"] = _parse_float_opt(parts[5])
+                if len(parts) >= 7:
+                    result["gpu_power_limit_w"] = _parse_float_opt(parts[6])
+                if len(parts) >= 8:
+                    result["gpu_fan_pct"] = _parse_int_opt(parts[7])
+        except Exception:
+            pass
 
-    _gpu_cache = (now, dict(result))
-    return result
+        _gpu_cache = (time.monotonic(), dict(result))
+        return result
 
 
 def get_resource_snapshot() -> ResourceSnapshot:

@@ -1,11 +1,8 @@
-"""Formal invariant and seeded property-based regression tests for Atelier.
-
-Converts all historically fixed bugs and architectural invariants into deterministic
-property checks across randomized inputs (100+ cases per invariant).
-"""
+"""Invariant, seeded property, and focused regression tests for Atelier."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 from pathlib import Path
 import random
@@ -14,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -643,6 +641,31 @@ class PropertyInvariantsTests(unittest.TestCase):
         self.assertFalse(st["loading"])
         self.assertFalse(svc._loading)
 
+    def test_gpu_cache_shares_one_probe_across_concurrent_callers(self) -> None:
+        from webui import system_monitor as sm
+
+        def fake_probe(*args, **kwargs):
+            time.sleep(0.035)
+            return SimpleNamespace(returncode=0, stdout="NVIDIA, 4096, 12288, 65, 68, 142, 170, 52\n")
+
+        for callers in (2, 4, 12):
+            with self.subTest(callers=callers), patch.object(sm, "_gpu_cache", (0.0, {})):
+                starting = threading.Barrier(callers)
+
+                def read_snapshot() -> dict:
+                    starting.wait(timeout=5)
+                    return sm.read_nvidia_gpu()
+
+                with patch("webui.system_monitor.subprocess.run", side_effect=fake_probe) as probe:
+                    with ThreadPoolExecutor(max_workers=callers) as pool:
+                        snapshots = list(pool.map(lambda _: read_snapshot(), range(callers)))
+                    self.assertEqual(probe.call_count, 1)
+                    self.assertEqual({snapshot["vram_used_mb"] for snapshot in snapshots}, {4096})
+                    snapshots[0]["vram_used_mb"] = -1
+                    self.assertEqual(sm.read_nvidia_gpu()["vram_used_mb"], 4096)
+                    sm.read_nvidia_gpu(force=True)
+                    self.assertEqual(probe.call_count, 2)
+
     def test_cockpit_gpu_and_active_run_telemetry(self) -> None:
         from webui import system_monitor as sm
 
@@ -684,6 +707,91 @@ class PropertyInvariantsTests(unittest.TestCase):
         self.assertEqual(tel["llm_tokens"], 40)
         self.assertGreater(tel["llm_tok_s"], 0.0)
         self.assertIn("planning", tel["stage_durations"])
+
+    def test_zero_tolerance_malformation_rejection(self) -> None:
+        # Localized hand/finger/face malformations must be rejected even if the critic praised the score.
+        localized_cases = [
+            {"defects": ["右手手指畸形且出現六指"]},
+            {"defects": ["手腕反折"]},
+            {"defects": ["臉部崩壞"]},
+            {"defects": ["deformed hand with extra fingers"]},
+            {"council": [{"role": "解剖專家", "comment": "左手出現多指與關節扭曲"}]},
+        ]
+        for extra in localized_cases:
+            with self.subTest(extra=extra):
+                res = enforce_critique_guardrails(
+                    {
+                        "overall_score": 96,
+                        "passed": True,
+                        "subscores": {"character": 95, "composition": 92, "anatomy": 90, "aesthetics": 95},
+                        "checklist_results": [{"item": "主體", "ok": True, "note": "畫面清晰"}],
+                        "summary_zh": "整體光影漂亮",
+                        "fix_strategy": "accept",
+                        **extra,
+                    },
+                    target_score=90,
+                )
+                self.assertFalse(res["passed"])
+                self.assertLessEqual(res["overall_score"], 72)
+                self.assertLessEqual(res["subscores"]["anatomy"], 64)
+                self.assertEqual(res.get("anatomy_status"), "mismatch")
+                self.assertEqual(res["fix_strategy"], "img2img_fix")
+
+        # Multi-limb / structural deformities must force full redraw (refine_prompt).
+        for extra in (
+            {"defects": ["臀部後方多長出一條腿"]},
+            {"required_results": [{"id": "pose_structure", "status": "match", "evidence": "extra legs fused together"}]},
+        ):
+            with self.subTest(structural=extra):
+                res = enforce_critique_guardrails(
+                    {
+                        "overall_score": 94,
+                        "passed": True,
+                        "subscores": {"character": 94, "composition": 92, "anatomy": 93, "aesthetics": 95},
+                        "checklist_results": [],
+                        "summary_zh": "氛圍良好",
+                        "fix_strategy": "accept",
+                        **extra,
+                    },
+                    target_score=90,
+                )
+                self.assertFalse(res["passed"])
+                self.assertEqual(res.get("anatomy_status"), "mismatch")
+                self.assertEqual(res["fix_strategy"], "refine_prompt")
+
+        # Negated clean notes must NOT trigger false-positive rejection.
+        clean = enforce_critique_guardrails(
+            {
+                "overall_score": 93,
+                "passed": True,
+                "subscores": {"character": 94, "composition": 92, "anatomy": 91, "aesthetics": 94},
+                "checklist_results": [{"item": "結構", "ok": True, "note": "手部臉部無崩壞，無明顯畸形"}],
+                "defects": [],
+                "summary_zh": "no extra limbs, 畫面自然流暢",
+                "fix_strategy": "accept",
+            },
+            target_score=90,
+        )
+        self.assertTrue(clean["passed"])
+        self.assertEqual(clean["overall_score"], 93)
+        self.assertEqual(clean["fix_strategy"], "accept")
+
+    def test_sanitize_positive_negations_moves_defects_preserves_danbooru(self) -> None:
+        from webui.llm_service import sanitize_positive_negations
+
+        pos, neg = sanitize_positive_negations(
+            "1girl, no hat, no socks, no limb entanglement, without extra limbs, avoid deformed hands, anime style",
+            "lowres, extra limbs",
+        )
+        self.assertIn("no hat", pos)
+        self.assertIn("no socks", pos)
+        self.assertIn("anime style", pos)
+        self.assertNotIn("no limb entanglement", pos)
+        self.assertNotIn("without extra limbs", pos)
+        self.assertNotIn("avoid deformed hands", pos)
+        self.assertIn("limb entanglement", neg)
+        self.assertIn("deformed hands", neg)
+        self.assertEqual(neg.lower().count("extra limbs"), 1)
 
 
 if __name__ == "__main__":

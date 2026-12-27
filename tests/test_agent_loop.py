@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import io
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from webui.agent_loop import AtelierOrchestrator, RunRequest, build_contact_sheet_bytes
 from webui.engines.base import EngineStatus, GenerationRequest, GenerationResult, ImageEngine
-from webui.llm_service import GemmaService, apply_tag_delta, enforce_critique_guardrails, extract_json_object, resolve_prompt_conflicts
+from webui.llm_service import (
+    GemmaService, apply_night_lighting, apply_tag_delta, enforce_critique_guardrails,
+    extract_json_object, prioritize_subject_tags, requests_night, resolve_prompt_conflicts, visual_brief_checks,
+)
 from webui.preferences import PreferencesStore
 from webui.session_store import SessionStore
 
@@ -169,8 +174,9 @@ class FakeLLM:
             "reply": "幫你拆成三幕！",
             "character_anchor": anchor,
             "council": council,
+            "council_decision": "先交代避雨的動機再切近景" if council else "",
             "scenes": [
-                {"scene_no": 1, "title": "進門", "caption_zh": "推開門鈴", "positive_prompt": f"{anchor}, entering cafe", "negative_prompt": "blurry"},
+                {"scene_no": 1, "title": "進門", "caption_zh": "推開門鈴", "character_beat": "她怕麻煩別人，先在門邊把傘收好。", "positive_prompt": f"{anchor}, entering cafe", "negative_prompt": "blurry"},
                 {"scene_no": 2, "title": "點餐", "caption_zh": "捧著熱茶", "positive_prompt": f"{anchor}, holding teacup", "negative_prompt": "blurry"},
                 {"scene_no": 3, "title": "回眸", "caption_zh": "窗外雨歇", "positive_prompt": f"{anchor}, smiling by window", "negative_prompt": "blurry"},
             ][:scene_count],
@@ -311,6 +317,25 @@ class TestAgentLoop(unittest.TestCase):
             self.assertEqual(len(eng.calls), 0)
             self.assertEqual(updated["messages"][-1]["content"], "這只是聊天喔！")
 
+    def test_auto_review_off_is_one_shot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("關閉自動驗收")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=True, clarify_responses=[{"ready": False, "questions": ["?"]}])
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(
+                sid, "sunset portrait", mode="auto_loop", max_iterations=5,
+                supervision="unattended", auto_review=False, clarify_before_draw=False,
+            ))
+            self._wait_idle(orch)
+            result = store.get_session(sid)
+            self.assertEqual(llm.clarify_calls, 0)
+            self.assertEqual(llm.critique_calls, 0)
+            self.assertEqual(len(eng.calls), 1)
+            self.assertEqual(len(result["versions"]), 1)
+            self.assertIn("未執行自動驗收", result["messages"][-1]["content"])
+
     def test_auto_loop_final_only_hq_upscale(self) -> None:
         class UpscalableEngine(FakeEngine):
             def upscale_image(self, image_bytes: bytes, **kwargs) -> GenerationResult:
@@ -358,23 +383,126 @@ class TestAgentLoop(unittest.TestCase):
             llm = FakeLLM(vision_enabled=True, scores=[70, 90])
             orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=prefs, min_free_ram_gb=0.0)
 
-            orch.start_run(
-                RunRequest(
-                    session_id=sess["session_id"],
-                    message="畫少女",
-                    mode="auto_loop",
-                    max_iterations=2,
-                    target_score=85,
-                    hires_mode="off",
+            plan = llm.plan_generation("畫成年女性穿乳膠服")
+            plan["positive_prompt"] = "1girl, adult woman, latex, (large breasts:1.3)"
+            with patch.object(llm, "plan_generation", return_value=plan):
+                orch.start_run(
+                    RunRequest(
+                        session_id=sess["session_id"],
+                        message="畫成年女性穿乳膠服",
+                        mode="auto_loop",
+                        max_iterations=2,
+                        target_score=85,
+                        hires_mode="off",
+                    )
                 )
-            )
-            self._wait_idle(orch)
+                self._wait_idle(orch)
 
             self.assertEqual(len(eng.calls), 2)
-            for call in eng.calls:
+            self.assertIn("latex", eng.calls[0].positive_prompt)
+            versions = store.get_session(sess["session_id"])["versions"]
+            for call, version in zip(eng.calls, versions, strict=True):
                 self.assertIn("large breasts", call.negative_prompt)
                 self.assertIn("thick thighs", call.negative_prompt)
-                self.assertTrue(call.positive_prompt.startswith("fair skin"))
+                self.assertIn("fair skin", call.positive_prompt)
+                self.assertNotIn("large breasts", call.positive_prompt)
+                self.assertEqual(version["positive_prompt"], call.positive_prompt)
+                self.assertEqual(version["negative_prompt"], call.negative_prompt)
+
+    def test_night_requirement_reaches_the_engine_and_review_on_every_round(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            prefs = PreferencesStore(Path(tmp) / "prefs.json")
+            prefs.update(global_positive_prefix="soft natural lighting, clean lineart", enable_web_tag_lookup=False)
+            sid = store.create_session("夜間測試")["session_id"]
+            engine = FakeEngine()
+            llm = FakeLLM(scores=[70, 93])
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=prefs, min_free_ram_gb=0)
+            plan = llm.plan_generation("夜間咖啡廳")
+            plan["negative_prompt"] = "(dark:1.2), night, bad hands"
+            with patch.object(llm, "plan_generation", return_value=plan), patch.object(
+                llm, "critique_image", wraps=llm.critique_image
+            ) as review:
+                orch.start_run(RunRequest(
+                    session_id=sid, message="畫一張晚上咖啡廳裡的人物", mode="auto_loop", max_iterations=2,
+                    hires_mode="off",
+                ))
+                self._wait_idle(orch)
+
+            self.assertEqual(len(engine.calls), 2)
+            for call in engine.calls:
+                self.assertTrue(call.positive_prompt.startswith("1girl, white hair, cat ears"))
+                self.assertIn("(night:1.25)", call.positive_prompt)
+                self.assertNotIn("natural lighting", call.positive_prompt)
+                self.assertNotIn("dark", call.negative_prompt)
+                self.assertNotIn("night", call.negative_prompt)
+                self.assertIn("clean lineart", call.positive_prompt)
+            self.assertEqual([call.kwargs["required_checks"][0]["id"] for call in review.call_args_list], ["night_scene"] * 2)
+
+    def test_night_lighting_and_subject_order_preserve_explicit_tags(self) -> None:
+        for text in ("不是夜間", "不要畫夜景", "避免出現夜景", "從白天一路拍到晚上", "not a night scene"):
+            with self.subTest(text=text):
+                self.assertFalse(requests_night(text))
+        self.assertTrue(requests_night("畫一張深夜的海邊"))
+        self.assertTrue(requests_night("畫一張夜間的海邊，不要白天"))
+        self.assertEqual(visual_brief_checks("daylight", "避免描寫性交"), [])
+        positive = "anime style, moonlit beach, (silver hair:1.25), smiling, sitting, (night_sky:1.3), sunrise, soft light"
+        ordered = prioritize_subject_tags(positive, ["silver hair", "smiling", "sitting"])
+        result = apply_night_lighting(ordered, "(dark:1.2), low quality, underexposed")
+        self.assertEqual(result, (
+            "(silver hair:1.25), smiling, sitting, anime style, moonlit beach, (night_sky:1.3), soft light",
+            "low quality, underexposed",
+        ))
+        self.assertEqual(apply_night_lighting(*result), result)
+        self.assertEqual(
+            prioritize_subject_tags("style, sitting, room, pale blonde hair, direct gaze, 1girl", ["sitting"]),
+            "1girl, pale blonde hair, direct gaze, sitting, style, room",
+        )
+
+    def test_explicit_core_action_and_model_authored_details_precede_the_background(self) -> None:
+        llm = GemmaService()
+        with patch.object(llm, "_chat_completion", return_value='{"positive_tags": ["pelvis"]}'):
+            completed = llm._complete_visible_anatomy(
+                "畫成年夫妻做愛，要看得到兩人的姿勢",
+                "bedroom, adult woman, adult man, direct gaze, explicit sexual act, night",
+                "blurry",
+                subject_tags=["adult woman", "adult man", "direct gaze", "explicit sexual act"],
+            )
+        self.assertEqual(completed, (
+            "adult woman, adult man, direct gaze, explicit sexual act, (sex:1.25), pelvis, bedroom, night"
+        ))
+
+    def test_explicit_adult_spouses_keep_distinct_roles_and_valid_weights(self) -> None:
+        llm = GemmaService()
+        request = "畫兩位成年夫妻，妻子短金髮，丈夫短棕髮，在夜間談話。"
+        result = llm._complete_visible_anatomy(
+            request, "room, short blonde hair:1.25, short brown hair, night", "",
+            subject_tags=["short blonde hair", "short brown hair"],
+        )
+        self.assertEqual(result, (
+            "1girl, 1boy, adult woman, adult man, (short blonde hair:1.25), short brown hair, room, night"
+        ))
+        self.assertEqual([x["id"] for x in visual_brief_checks(result, request)], ["night_scene", "adult_pair"])
+        self.assertEqual(visual_brief_checks("two women", "兩位成年女性，畫兩人的閒談"), [])
+
+    def test_prompt_only_returns_the_planned_tags_as_chat(self) -> None:
+        llm = GemmaService()
+        planned = json.dumps({
+            "action": "prompt",
+            "reply": "親切的對話",
+            "positive_prompt": "adult woman, black lace lingerie, latex",
+            "negative_prompt": "blurry, watermark",
+        })
+        with patch.object(llm, "status", return_value={"vision_enabled": False}), patch.object(
+            llm, "_chat_completion", return_value=planned
+        ):
+            for planner in (llm.plan_generation, llm.plan_with_expert_council):
+                with self.subTest(planner=planner.__name__):
+                    result = planner("只寫成年角色的提示詞")
+                    self.assertEqual(result["action"], "chat")
+                    self.assertIn("black lace lingerie, latex", result["reply"])
+                    self.assertIn("blurry, watermark", result["reply"])
+                    self.assertEqual(planner("請畫", force_generate=True)["action"], "generate")
 
     def test_passed_bug_fixed_and_delta_tags(self) -> None:
         crit = enforce_critique_guardrails(
@@ -505,6 +633,12 @@ class TestAgentLoop(unittest.TestCase):
 
             self.assertEqual(updated["versions"][-1]["mode"], "storyboard_sheet")
             self.assertEqual(updated["best_version_id"], updated["versions"][-1]["version_id"])
+            self.assertFalse(updated["versions"][-1]["passed"])
+            self.assertIn("第 3 幕驗收未通過", updated["messages"][-1]["content"])
+            self.assertFalse(updated["messages"][-1]["meta"]["promoted"])
+            for message in updated["messages"]:
+                if message.get("kind") == "critique" and message["meta"]["passed"] is False:
+                    self.assertFalse(message["meta"]["promoted"])
 
     def test_single_mode_runs_one_shot_visual_critique(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -519,6 +653,7 @@ class TestAgentLoop(unittest.TestCase):
                     session_id=sess["session_id"],
                     message="水手服少女",
                     mode="single",
+                    scene_count=10,
                     use_adetailer=True,
                     hires_mode="off",
                 )
@@ -527,10 +662,233 @@ class TestAgentLoop(unittest.TestCase):
 
             updated = store.get_session(sess["session_id"])
             self.assertEqual(len(updated["versions"]), 1)
+            self.assertIsNone(updated.get("storyboard_draft"))
             self.assertEqual(len(eng.calls), 1)
             self.assertTrue(eng.calls[0].use_adetailer)
             self.assertEqual(llm.critique_calls, 1)
             self.assertEqual(updated["versions"][0]["score"], 76)
+            self.assertFalse(updated["versions"][0]["passed"])
+            self.assertNotIn("刷新最佳", str(updated["messages"]))
+            self.assertIn("未通過", updated["messages"][-1]["content"])
+
+    def test_failed_review_cannot_trigger_automatic_finalization(self) -> None:
+        for mode in ("single", "tournament"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                store = SessionStore(Path(tmp))
+                sid = store.create_session("待修版")["session_id"]
+                eng = FakeEngine()
+                orch = AtelierOrchestrator(
+                    store, FakeLLM(vision_enabled=True, scores=[78]), {"sd_webui": eng},
+                    prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0,
+                )
+                orch.start_run(RunRequest(
+                    session_id=sid, mode=mode, message="全身構圖", target_score=90,
+                    max_iterations=1, hires_mode="final_only", refiner_model="refiner.safetensors",
+                ))
+                self._wait_idle(orch)
+                session = store.get_session(sid)
+                self.assertEqual(len(eng.calls), 1 if mode == "single" else 4)
+                self.assertFalse(any(v.get("is_hq_final") for v in session["versions"]))
+                self.assertIn("未通過", session["messages"][-1]["content"])
+                reviews = [m for m in session["messages"] if m.get("kind") == "critique"]
+                self.assertTrue(reviews)
+                self.assertTrue(all(m["meta"]["promoted"] is False for m in reviews))
+
+    def test_supervised_single_waits_for_edit_and_uses_saved_plan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("單圖核准")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=True)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(
+                sid, "畫白髮貓耳", mode="single", supervision="supervised", auto_review=False,
+                reference_image_b64="fake-reference-payload",
+            ))
+            self._wait_idle(orch)
+            draft = orch.get_session(sid)["storyboard_draft"]
+            self.assertEqual(draft["status"], "pending")
+            self.assertEqual(draft["output_mode"], "single")
+            self.assertFalse(draft["auto_review"])
+            self.assertEqual(eng.calls, [])
+            self.assertEqual(llm.planned_requests, ["畫白髮貓耳"])
+            self.assertEqual(store.get_session(sid)["_storyboard_request"]["reference_image_b64"], "fake-reference-payload")
+
+            edited_scene = dict(draft["scenes"][0], positive_prompt="blue hair, rainy street")
+            edited = orch.edit_storyboard(sid, draft["draft_id"], {"revision": draft["revision"], "scenes": [edited_scene]})
+            orch.edit_storyboard(sid, draft["draft_id"], {"revision": edited["revision"]}, approve=True)
+            self._wait_idle(orch)
+            result = orch.get_session(sid)
+            self.assertEqual(result["storyboard_draft"]["status"], "completed")
+            self.assertEqual(eng.calls[0].positive_prompt, "blue hair, rainy street")
+            self.assertEqual(llm.planned_requests, ["畫白髮貓耳"])
+            self.assertEqual(llm.critique_calls, 0)
+            self.assertIn("人工檢視", result["messages"][-1]["content"])
+
+    def test_supervised_tournament_without_auto_review_keeps_manual_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("選秀核准")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=True)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(
+                sid, "畫紅髮魔法師", mode="tournament", supervision="supervised", auto_review=False,
+                max_iterations=4, hires_mode="always", refiner_model="refiner.safetensors",
+            ))
+            self._wait_idle(orch)
+            draft = orch.get_session(sid)["storyboard_draft"]
+            self.assertEqual(draft["status"], "pending")
+            self.assertEqual(draft["output_mode"], "tournament")
+            self.assertEqual(eng.calls, [])
+
+            edited_scene = dict(draft["scenes"][0], positive_prompt="red hair, wizard hat")
+            edited = orch.edit_storyboard(sid, draft["draft_id"], {"revision": draft["revision"], "scenes": [edited_scene]})
+            orch.edit_storyboard(sid, draft["draft_id"], {"revision": edited["revision"]}, approve=True)
+            self._wait_idle(orch)
+            result = orch.get_session(sid)
+            self.assertEqual(result["storyboard_draft"]["status"], "completed")
+            self.assertEqual(len(eng.calls), 4)
+            self.assertTrue(all(call.positive_prompt == "red hair, wizard hat" for call in eng.calls))
+            self.assertEqual(llm.critique_calls, 0)
+            self.assertEqual(sum(v["mode"] == "tournament_candidate" for v in result["versions"]), 4)
+            self.assertEqual(sum(v["mode"] == "contact_sheet" for v in result["versions"]), 1)
+            summary = result["messages"][-1]
+            self.assertIn("尚未自動評選", summary["content"])
+            self.assertFalse(summary["meta"]["promoted"])
+
+    def test_supervised_single_generation_failure_returns_to_pending_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("單圖恢復")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(sid, "single subject", mode="single", supervision="supervised", auto_review=False))
+            self._wait_idle(orch)
+            draft = orch.get_session(sid)["storyboard_draft"]
+            original_generate = eng.generate
+            fail = [True]
+
+            def fail_once(request, cancel_event=None):
+                if fail[0]:
+                    fail[0] = False
+                    raise RuntimeError("fake generation failure")
+                return original_generate(request, cancel_event)
+
+            with patch.object(eng, "generate", side_effect=fail_once):
+                orch.edit_storyboard(sid, draft["draft_id"], {"revision": draft["revision"]}, approve=True)
+                self._wait_idle(orch)
+            pending = orch.get_session(sid)["storyboard_draft"]
+            self.assertEqual(pending["status"], "pending")
+            self.assertIn("fake generation failure", pending["render_error"])
+            self.assertEqual(orch.get_session(sid)["versions"], [])
+            orch.edit_storyboard(sid, draft["draft_id"], {"revision": pending["revision"]}, approve=True)
+            self._wait_idle(orch)
+            result = orch.get_session(sid)
+            self.assertEqual(result["storyboard_draft"]["status"], "completed")
+            self.assertEqual(len(result["versions"]), 1)
+            self.assertEqual(llm.planned_requests, ["single subject"])
+
+    def test_supervised_single_preserves_explicit_base_version_img2img(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("參考既有版本")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(sid, "base image", mode="single", auto_review=False))
+            self._wait_idle(orch)
+            base_id = store.get_session(sid)["versions"][0]["version_id"]
+            orch.start_run(RunRequest(
+                sid, "refine the base", mode="single", supervision="supervised", auto_review=False,
+                base_version_id=base_id, denoise=0.31,
+            ))
+            self._wait_idle(orch)
+            draft = orch.get_session(sid)["storyboard_draft"]
+            orch.edit_storyboard(sid, draft["draft_id"], {"revision": draft["revision"]}, approve=True)
+            self._wait_idle(orch)
+            self.assertEqual(len(eng.calls), 2)
+            self.assertEqual(eng.calls[1].mode, "img2img")
+            self.assertIsNotNone(eng.calls[1].init_image_bytes)
+            refined = store.get_session(sid)["versions"][-1]
+            self.assertEqual(refined["parent_version_id"], base_id)
+            self.assertEqual(refined["denoise"], 0.31)
+            self.assertEqual(eng.calls[1].denoising_strength, 0.31)
+
+    def test_supervised_image_preview_is_available_while_engine_is_offline(self) -> None:
+        class OfflineEngine(FakeEngine):
+            def check_health(self):
+                status = super().check_health()
+                status.online = False
+                return status
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("離線時先預覽")["session_id"]
+            engine = OfflineEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(sid, "offline preview", mode="single", supervision="supervised"))
+            self._wait_idle(orch)
+            draft = orch.get_session(sid)["storyboard_draft"]
+            self.assertEqual(draft["status"], "pending")
+            self.assertEqual(engine.calls, [])
+
+    def test_storyboard_auto_review_off_still_renders_panels_and_sheet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("人工驗收分鏡")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=True)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            orch.start_run(RunRequest(
+                sid, "雨天咖啡廳", mode="storyboard", supervision="unattended", auto_review=False, scene_count=2,
+            ))
+            self._wait_idle(orch)
+            result = orch.get_session(sid)
+            draft = result["storyboard_draft"]
+            self.assertEqual(draft["status"], "completed")
+            self.assertFalse(draft["auto_review"])
+            self.assertEqual(len(eng.calls), 2)
+            self.assertEqual(llm.critique_calls, 0)
+            self.assertEqual(sum(v["mode"] == "storyboard_panel" for v in result["versions"]), 2)
+            self.assertEqual(result["versions"][-1]["mode"], "storyboard_sheet")
+            self.assertIn("未執行 Vision 自動驗收", result["messages"][-1]["content"])
+
+    def test_reference_image_reaches_expert_single_and_storyboard_planners(self) -> None:
+        for mode in ("single", "storyboard"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                store = SessionStore(Path(tmp))
+                sid = store.create_session("專家附圖")["session_id"]
+                engine = FakeEngine()
+                llm = FakeLLM(vision_enabled=False)
+                orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+                seen = []
+                if mode == "single":
+                    original = llm.plan_with_expert_council
+                    def capture(*args, **kwargs):
+                        seen.append(kwargs.get("user_reference_image_b64"))
+                        return original(*args, **kwargs)
+                    with patch.object(llm, "plan_with_expert_council", side_effect=capture):
+                        orch.start_run(RunRequest(
+                            sid, "adult character", mode=mode, use_expert_council=True,
+                            supervision="supervised", reference_image_b64="soft-reference",
+                        ))
+                        self._wait_idle(orch)
+                else:
+                    original = llm.plan_storyboard
+                    def capture(*args, **kwargs):
+                        seen.append(kwargs.get("user_reference_image_b64"))
+                        return original(*args, **kwargs)
+                    with patch.object(llm, "plan_storyboard", side_effect=capture):
+                        orch.start_run(RunRequest(
+                            sid, "adult character", mode=mode, use_expert_council=True,
+                            supervision="supervised", scene_count=2, reference_image_b64="soft-reference",
+                        ))
+                        self._wait_idle(orch)
+                self.assertEqual(seen, ["soft-reference"])
+                self.assertEqual(engine.calls, [])
 
     def test_storyboard_mode_builds_scenes_and_sheet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -554,6 +912,182 @@ class TestAgentLoop(unittest.TestCase):
             # 3 scene panels + 1 storyboard_sheet = 4
             self.assertEqual(len(updated["versions"]), 4)
             self.assertEqual(updated["versions"][-1]["mode"], "storyboard_sheet")
+
+    def test_supervised_storyboard_keeps_edits_and_resumes_at_unfinished_scene(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("分鏡核准")["session_id"]
+            engine = FakeEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            req = RunRequest(sid, "朋友一起玩遊戲", mode="storyboard", storyboard_mode="supervised", scene_count=2)
+
+            with patch.object(llm, "plan_storyboard", wraps=llm.plan_storyboard) as plan:
+                orch.start_run(req)
+                self._wait_idle(orch)
+                draft = orch.get_session(sid)["storyboard_draft"]
+                self.assertEqual(draft["status"], "pending")
+                self.assertEqual(engine.calls, [])
+                self.assertNotIn("_storyboard_request", orch.get_session(sid))
+                cast = [
+                    {"id": "mina", "name": "Mina", "appearance": "gold hair, red hoodie"},
+                    {"id": "yuna", "name": "Yuna", "appearance": "black hair, blue sweater"},
+                ]
+                scenes = [
+                    {
+                        "scene_no": scene["scene_no"], "positive_prompt": f"co-op gaming, scene {scene['scene_no']}",
+                        "negative_prompt": "no neon", "placements": [
+                            {"character_id": "mina", "position": "left", "action": "holds a controller"},
+                            {"character_id": "yuna", "position": "right", "action": "laughs"},
+                        ], "crowd": "",
+                    }
+                    for scene in draft["scenes"]
+                ]
+                edited = {"revision": draft["revision"], "cast": cast, "scenes": scenes}
+                saved = orch.edit_storyboard(sid, draft["draft_id"], edited)
+                with self.assertRaises(RuntimeError):
+                    orch.edit_storyboard(sid, draft["draft_id"], edited, approve=True)
+
+                generate = engine.generate
+
+                def fail_second(request, cancel_event=None):
+                    if "scene 2" in request.positive_prompt:
+                        raise RuntimeError("測試繪圖引擎中斷")
+                    return generate(request, cancel_event)
+
+                with patch.object(engine, "generate", side_effect=fail_second):
+                    orch.edit_storyboard(sid, draft["draft_id"], {"revision": saved["revision"]}, approve=True)
+                    self._wait_idle(orch)
+                pending = orch.get_session(sid)["storyboard_draft"]
+                self.assertEqual(pending["status"], "pending")
+                first_version = pending["scenes"][0]["rendered_version_id"]
+                self.assertEqual(engine.calls[0].scene_cast, cast)
+                self.assertEqual(engine.calls[0].positive_prompt, "co-op gaming, scene 1")
+                self.assertEqual(engine.calls[0].negative_prompt, "no neon")
+                self.assertEqual(engine.calls[0].scene_placements, scenes[0]["placements"])
+                self.assertFalse(engine.calls[0].use_adetailer)
+
+                orch.edit_storyboard(sid, draft["draft_id"], {"revision": pending["revision"]}, approve=True)
+                self._wait_idle(orch)
+                result = orch.get_session(sid)
+                self.assertEqual(result["storyboard_draft"]["status"], "completed")
+                self.assertEqual([v["mode"] for v in result["versions"]], [
+                    "storyboard_panel", "storyboard_panel", "storyboard_sheet",
+                ])
+                self.assertEqual(result["versions"][0]["version_id"], first_version)
+                self.assertEqual(len(engine.calls), 2)
+                self.assertEqual(plan.call_count, 1)
+
+    def test_storyboard_clarification_and_supervision_are_independent(self) -> None:
+        for supervision in ("supervised", "unattended"):
+            for clarify in (False, True):
+                with self.subTest(supervision=supervision, clarify=clarify), tempfile.TemporaryDirectory() as tmp:
+                    store = SessionStore(Path(tmp))
+                    sid = store.create_session("演唱會")["session_id"]
+                    engine = FakeEngine()
+                    question = {"id": "light", "question": "想要哪種光線？", "options": ["暖光"]}
+                    llm = FakeLLM(vision_enabled=False, clarify_responses=[{"ready": False, "questions": [question]}])
+                    orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+                    request = RunRequest(
+                        sid, "演唱會群眾", mode="storyboard", supervision=supervision, scene_count=2,
+                        clarify_before_draw=clarify, auto_review=False, hires_mode="off",
+                    )
+                    orch.start_run(request)
+                    self._wait_idle(orch)
+                    if clarify:
+                        waiting = store.get_session(sid)
+                        self.assertEqual(waiting["messages"][-1]["kind"], "clarify_questions")
+                        self.assertIsNone(waiting.get("storyboard_draft"))
+                        self.assertEqual(len(engine.calls), 0)
+                        orch.start_run(replace(
+                            request, message="暖光", clarify_round=1, original_request=request.message,
+                            clarify_answers=[{"question": question["question"], "answer": "暖光"}],
+                        ))
+                        self._wait_idle(orch)
+
+                    expected_status = "pending" if supervision == "supervised" else "completed"
+                    self.assertEqual(llm.clarify_calls, 2 if clarify else 0)
+                    self.assertEqual(len(engine.calls), 0 if supervision == "supervised" else 2)
+                    self.assertEqual(orch.get_session(sid)["storyboard_draft"]["status"], expected_status)
+
+    def test_storyboard_preserves_images_if_vision_cannot_parse_the_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("驗收服務中斷")["session_id"]
+            engine = FakeEngine()
+            llm = FakeLLM(vision_enabled=True)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            with patch.object(llm, "critique_image", side_effect=ValueError("invalid JSON")):
+                orch.start_run(RunRequest(
+                    sid, "演唱會群眾", mode="storyboard", storyboard_mode="unattended", scene_count=2,
+                ))
+                self._wait_idle(orch)
+            result = orch.get_session(sid)
+            self.assertEqual(result["storyboard_draft"]["status"], "completed")
+            self.assertIn("視覺驗收尚未完成", result["storyboard_draft"]["diagnostic"])
+            self.assertEqual(len(engine.calls), 2)
+            self.assertEqual(len(result["versions"]), 3)
+            self.assertIsNone(result["versions"][0]["score"])
+
+    def test_storyboard_blocks_a_continuation_that_lost_named_placements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("續批角色連戲")["session_id"]
+            engine = FakeEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            plan = llm.plan_storyboard("同一位成年角色", scene_count=2)
+            plan["cast"] = [{"id": "lead", "name": "主角", "appearance": "middle-aged adult, average build"}]
+            plan["scenes"][0]["placements"] = [{"character_id": "lead", "position": "center", "action": "wave"}]
+            with patch.object(llm, "plan_storyboard", return_value=plan):
+                orch.start_run(RunRequest(sid, "同一位成年角色", mode="storyboard", scene_count=2))
+                self._wait_idle(orch)
+            result = orch.get_session(sid)
+            self.assertEqual(engine.calls, [])
+            self.assertEqual(result["storyboard_draft"]["status"], "pending")
+            self.assertIn("第 2 幕缺少具名角色", result["storyboard_draft"]["render_error"])
+
+    def test_storyboard_prefers_verified_cast_and_action_to_a_high_score(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("必要條件驗收")["session_id"]
+            engine = FakeEngine()
+            llm = FakeLLM(vision_enabled=True)
+            orch = AtelierOrchestrator(store, llm, {"sd_webui": engine}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
+            plan = llm.plan_storyboard("同一位成年角色", scene_count=2)
+            plan["cast"] = [{
+                "id": "lead", "name": "主角", "appearance": "middle-aged adult, average build",
+                "default_wardrobe": "overcoat",
+            }]
+            for scene in plan["scenes"]:
+                scene["placements"] = [{
+                    "character_id": "lead", "position": "center", "action": "raises left hand",
+                    "wardrobe": "blue sweater",
+                }]
+
+            def review(_image, *, round_index, required_checks, **_kwargs):
+                wrong = round_index == 1
+                self.assertIn("blue sweater", required_checks[1]["description"])
+                return {
+                    "overall_score": 99 if wrong else 85,
+                    "passed": True,
+                    "required_results": [
+                        {"id": check["id"], "status": "mismatch" if wrong else "match", "evidence": "圖中細節"}
+                        for check in required_checks
+                    ],
+                }
+
+            with patch.object(llm, "plan_storyboard", return_value=plan), patch.object(llm, "critique_image", side_effect=review):
+                orch.start_run(RunRequest(sid, "同一位成年角色", mode="storyboard", scene_count=2, max_iterations=2))
+                self._wait_idle(orch)
+            result = orch.get_session(sid)
+            frames = [v for v in result["versions"] if v["mode"] == "storyboard_panel"]
+            self.assertEqual([v["score"] for v in frames], [78, 85, 78, 85])
+            self.assertFalse(frames[0]["passed"])
+            self.assertEqual(
+                [scene["rendered_version_id"] for scene in result["storyboard_draft"]["scenes"]],
+                [frames[1]["version_id"], frames[3]["version_id"]],
+            )
 
     def test_expert_council_saves_council_meta(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -599,6 +1133,44 @@ class TestAgentLoop(unittest.TestCase):
         self.assertEqual(seen_counts, [1])
 
     @patch("webui.llm_service.requests.post")
+    def test_llm_service_json_stream_fails_fast_on_reserved_token_prefix(self, mock_post: MagicMock) -> None:
+        import json as _json
+
+        llm = GemmaService()
+        llm._probe_health = lambda: (True, False, None)
+
+        def make_response(parts: list[str]) -> MagicMock:
+            response = MagicMock()
+            response.ok = True
+            response.headers = {"content-type": "text/event-stream"}
+            response.iter_lines.return_value = [
+                f'data: {{"choices": [{{"delta": {{"content": {_json.dumps(part)}}}}}]}}'
+                for part in parts
+            ] + ["data: [DONE]"]
+            response.__enter__ = lambda s: s
+            response.__exit__ = lambda s, *a: False
+            return response
+
+        request = [{"role": "user", "content": "只輸出單一合法 JSON 物件。"}]
+        for token_id in (0, 49, 9999):
+            for sep in ("", "\n", " \t"):
+                for width in (1, 2, 7, 13, 40):
+                    with self.subTest(token_id=token_id, sep=sep, width=width):
+                        marker = f"<unused{token_id}>"
+                        stuck = sep.join([marker] * 3)
+                        parts = [stuck[i:i + width] for i in range(0, len(stuck), width)]
+                        mock_post.return_value = make_response(parts)
+                        with self.assertRaisesRegex(RuntimeError, "Gemma 推論輸出異常.*保留 token"):
+                            llm._chat_completion(request)
+
+                        mock_post.return_value = make_response(parts)
+                        self.assertEqual(llm.chat("請原樣重複這段普通文字。"), stuck)
+
+                        json_text = _json.dumps({"reply": stuck})
+                        mock_post.return_value = make_response([json_text])
+                        self.assertEqual(llm._chat_completion(request), json_text)
+
+    @patch("webui.llm_service.requests.post")
     def test_llm_service_utf8_bytes_sse_no_mojibake(self, mock_post: MagicMock) -> None:
         llm = GemmaService()
         llm._probe_health = lambda: (True, False, None)
@@ -622,21 +1194,24 @@ class TestAgentLoop(unittest.TestCase):
     def test_storyboard_locks_character_anchor_and_expert_council(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = SessionStore(Path(tmp))
-            sess = store.create_session("StoryboardAnchorTest")
+            personality = "有禮貌，怕弄濕店裡地板"
+            sess = store.create_session("StoryboardAnchorTest", character_personality=personality)
             eng = FakeEngine()
             llm = FakeLLM(vision_enabled=False)
             orch = AtelierOrchestrator(store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0)
 
-            orch.start_run(
-                RunRequest(
-                    session_id=sess["session_id"],
-                    message="水手服少女的一整天",
-                    mode="storyboard",
-                    scene_count=3,
-                    use_expert_council=True,
+            with patch.object(llm, "plan_storyboard", wraps=llm.plan_storyboard) as plan:
+                orch.start_run(
+                    RunRequest(
+                        session_id=sess["session_id"],
+                        message="水手服少女的一整天",
+                        mode="storyboard",
+                        scene_count=3,
+                        use_expert_council=True,
+                    )
                 )
-            )
-            self._wait_idle(orch)
+                self._wait_idle(orch)
+            self.assertEqual(plan.call_args.kwargs["character_personality"], personality)
 
             updated = store.get_session(sess["session_id"])
             self.assertIn("silver hair", updated["character_bible"])
@@ -644,8 +1219,34 @@ class TestAgentLoop(unittest.TestCase):
             for call in eng.calls:
                 self.assertIn("silver hair", call.positive_prompt)
                 self.assertIn("navy sailor uniform", call.positive_prompt)
+                self.assertNotIn(personality, call.positive_prompt)
             plan_msg = next(m for m in updated["messages"] if m["kind"] == "director_plan")
             self.assertEqual(len(plan_msg["meta"]["council"]), 3)
+            self.assertEqual(plan_msg["meta"]["council_decision"], "先交代避雨的動機再切近景")
+            self.assertEqual(plan_msg["meta"]["story_beats"][0]["character_beat"], "她怕麻煩別人，先在門邊把傘收好。")
+
+    def test_partial_storyboard_keeps_requested_count_and_saved_panels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp))
+            sid = store.create_session("PartialStoryboard")["session_id"]
+            eng = FakeEngine()
+            llm = FakeLLM(vision_enabled=False)
+            orch = AtelierOrchestrator(
+                store, llm, {"sd_webui": eng}, prefs=self._isolated_prefs(tmp), min_free_ram_gb=0.0
+            )
+            events = orch.broker.subscribe(sid)
+            orch.start_run(RunRequest(session_id=sid, message="雨天咖啡廳", mode="storyboard", scene_count=4))
+            self._wait_idle(orch)
+            emitted = []
+            while not events.empty():
+                emitted.append(events.get_nowait())
+            stages = [e for e in emitted if e["type"] == "stage_changed" and e["stage"] == "generating"]
+            self.assertEqual([event["max_rounds"] for event in stages], [4, 4, 4])
+            finished = next(e for e in emitted if e["type"] == "loop_finished")
+            self.assertEqual(finished["status"], "partial")
+            self.assertIn("3/4", finished["diagnostic"])
+            self.assertEqual(len(eng.calls), 3)
+            self.assertTrue(finished["best_version_id"])
 
     def test_repair_details_version_uses_low_denoise_hand_adetailer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -843,12 +1444,14 @@ class TestAgentLoop(unittest.TestCase):
             "remove_tags": [],
             "recommended_denoise": 0.45,
             "council": [
-                {"role": "👗 領結褶皺考據師", "comment": "水手領折線立體"},
-                {"role": "🦴 骨科住院醫師", "comment": "五指根數正確無脫臼"},
-                {"role": "🎭 腦洞劇作家", "comment": "眼神像剛偷買到最後一顆草莓大福！"},
+                {"role": "角色連戲顧問", "comment": "水手領折線立體"},
+                {"role": "視覺構圖顧問", "comment": "領結未被手遮住", "responds_to": "角色連戲顧問"},
+                {"role": "敘事節奏顧問", "comment": "觀眾先看到她手裡的信"},
             ],
+            "council_decision": "先突出持信的動作",
         }
-        real_llm._chat_completion = MagicMock(return_value=_json.dumps(mock_payload, ensure_ascii=False))
+        complete = _json.dumps(mock_payload, ensure_ascii=False)
+        real_llm._chat_completion = MagicMock(side_effect=[complete[:-1], complete])
         crit = real_llm.critique_image(
             _make_png((120, 180, 220)),
             user_request="畫水手服少女",
@@ -859,6 +1462,11 @@ class TestAgentLoop(unittest.TestCase):
         )
         self.assertTrue(crit["passed"])
         self.assertEqual(len(crit["council"]), 3)
+        self.assertEqual(crit["council_diagnostic"], "")
+        self.assertEqual(crit["council_decision"], "先突出持信的動作")
+        first_call, repair_call = real_llm._chat_completion.call_args_list
+        self.assertGreater(first_call.kwargs["max_tokens"], 680)
+        self.assertIn("不可補造", repair_call.args[0][1]["content"])
 
         # Orchestrator saves council metadata into critique chat message
         with tempfile.TemporaryDirectory() as tmp:

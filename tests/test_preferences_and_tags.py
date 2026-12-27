@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from webui.preferences import DEFAULT_USER_AVOID_TAGS, PreferencesStore, merge_tag_lists
+from webui.preferences import PreferencesStore, merge_tag_lists
 from webui import tag_search
 from webui.tag_search import extract_search_keywords, lookup_trending_hints, search_danbooru_tags
 
@@ -24,8 +24,7 @@ class TestPreferencesAndTags(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PreferencesStore(Path(tmp) / "prefs.json")
             defaults = store.get()
-            self.assertIn("large breasts", defaults["global_negative"])
-            self.assertIn("thick thighs", defaults["global_negative"])
+            self.assertEqual(defaults["global_negative"], "")
             self.assertTrue(defaults["enable_web_tag_lookup"])
 
             updated = store.update(
@@ -37,7 +36,6 @@ class TestPreferencesAndTags(unittest.TestCase):
             self.assertEqual(updated["global_positive_prefix"], "fair skin, clear skin")
             self.assertFalse(updated["enable_web_tag_lookup"])
             self.assertEqual(store.get(), updated)
-            self.assertIn("large breasts", DEFAULT_USER_AVOID_TAGS)
 
     def test_extract_keywords_and_offline_fallback(self) -> None:
         self.assertEqual(extract_search_keywords("幫我畫穿水手服的貓耳少女"), ["sailor", "cat_ears"])

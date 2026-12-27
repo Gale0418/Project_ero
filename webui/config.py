@@ -12,33 +12,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 WEBUI_DIR = Path(__file__).resolve().parent
 STATIC_DIR = WEBUI_DIR / "static"
 
-DREAMSPRITE_DIR = Path(
-    os.getenv("PROJECT_ERO_DREAMSPRITE_DIR", r"D:\MyGame\Dreamsprite")
-)
 LOCAL_LLAMA_SERVER_EXE = BASE_DIR / "tools" / "llama" / "llama-server.exe"
 LOCAL_GEMMA_MODEL_PATH = BASE_DIR / "data" / "models" / "gemma-4-E4B-it-uncensored-Q8_0.gguf"
-
-_default_llama_server = (
-    LOCAL_LLAMA_SERVER_EXE
-    if LOCAL_LLAMA_SERVER_EXE.is_file()
-    else (DREAMSPRITE_DIR / "tools" / "llama-server.exe")
-)
-_default_gemma_model = (
-    LOCAL_GEMMA_MODEL_PATH
-    if LOCAL_GEMMA_MODEL_PATH.is_file()
-    else (DREAMSPRITE_DIR / "data" / "models" / "gemma-4-E4B-it-uncensored-Q8_0.gguf")
-)
 
 LLAMA_SERVER_EXE = Path(
     os.getenv(
         "PROJECT_ERO_LLAMA_SERVER",
-        str(_default_llama_server),
+        str(LOCAL_LLAMA_SERVER_EXE),
     )
 )
 GEMMA_MODEL_PATH = Path(
     os.getenv(
         "PROJECT_ERO_GEMMA_MODEL",
-        str(_default_gemma_model),
+        str(LOCAL_GEMMA_MODEL_PATH),
     )
 )
 GEMMA_MMPROJ_PATH = Path(
@@ -53,6 +39,7 @@ LLAMA_PORT = int(os.getenv("PROJECT_ERO_LLAMA_PORT", "11436"))
 
 SD_WEBUI_URL = os.getenv("PROJECT_ERO_SD_WEBUI_URL", "http://127.0.0.1:7860").rstrip("/")
 SD_WEBUI_DIR = Path(os.getenv("PROJECT_ERO_SD_WEBUI_DIR", r"D:\AI\webui"))
+SD_WEBUI_TIMEOUT = int(os.getenv("PROJECT_ERO_SD_WEBUI_TIMEOUT", "1800"))
 
 COMFYUI_URL = os.getenv("PROJECT_ERO_COMFYUI_URL", "http://127.0.0.1:8188").rstrip("/")
 COMFYUI_PORTABLE_DIR = Path(
